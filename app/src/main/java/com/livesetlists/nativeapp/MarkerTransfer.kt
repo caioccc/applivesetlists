@@ -34,9 +34,10 @@ object MarkerTransfer {
                 db.chords(song.id).forEach { chord ->
                     chords.put(JSONObject().apply {
                         put("note", chord.note)
-                        put("note_fmt", chord.note)
+                        put("note_fmt", chord.noteFmt.ifBlank { chord.note })
                         put("start", chord.startSeconds)
                         put("end", chord.endSeconds)
+                        chord.tempo?.let { put("tempo", it) }
                     })
                 }
                 put("chords", chords)
@@ -78,21 +79,25 @@ object MarkerTransfer {
                     song.id,
                     section.optString("name", "Seção"),
                     section.optLong("start_ms", 0).coerceAtLeast(0),
-                    if (section.has("end_ms")) section.optLong("end_ms") else null
+                    if (section.has("end_ms") && !section.isNull("end_ms")) section.optLong("end_ms") else null
                 )
             }
-            db.replaceSections(song.id, sections)
+            db.replaceSections(song.id, sections, markLocal = true)
             val chords = mutableListOf<Chord>()
             val chordArray = data.optJSONArray("chords") ?: JSONArray()
             for (chordIndex in 0 until chordArray.length()) {
                 val chord = chordArray.getJSONObject(chordIndex)
+                val note = chord.optString("note").ifBlank { chord.optString("note_fmt") }
+                val noteFmt = chord.optString("note_fmt").ifBlank { note }
                 chords += Chord(
-                    chord.optString("note_fmt", chord.optString("note")),
-                    chord.optDouble("start", chord.optDouble("start_seconds")),
-                    chord.optDouble("end", chord.optDouble("end_seconds"))
+                    note = note,
+                    startSeconds = chord.optDouble("start", chord.optDouble("start_seconds")),
+                    endSeconds = chord.optDouble("end", chord.optDouble("end_seconds")),
+                    noteFmt = noteFmt,
+                    tempo = if (chord.has("tempo") && !chord.isNull("tempo")) chord.optInt("tempo") else null
                 )
             }
-            db.replaceChords(song.id, chords)
+            db.replaceChords(song.id, chords, markLocal = true)
             imported++
         }
         return imported

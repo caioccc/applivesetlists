@@ -24,9 +24,12 @@ class SectionTimelineView @JvmOverloads constructor(
     private var durationMs = 0L
     private var positionMs = 0L
     private var markers: List<Section> = emptyList()
-    private var dragging = false
+    private var scrubbing = false
+    private var activeMarker: Section? = null
+    private var activeMarkerOriginalStart = 0L
 
     var onSeek: ((Long) -> Unit)? = null
+    var onMarkerMoved: ((Section, Long) -> Unit)? = null
 
     init {
         isClickable = true
@@ -36,13 +39,13 @@ class SectionTimelineView @JvmOverloads constructor(
 
     fun setData(totalMs: Long, sectionMarkers: List<Section>) {
         durationMs = totalMs.coerceAtLeast(1L)
-        markers = sectionMarkers
+        markers = sectionMarkers.sortedBy { it.startMs }
         invalidate()
     }
 
     fun updatePosition(ms: Long) {
         positionMs = ms.coerceIn(0L, durationMs)
-        if (!dragging) invalidate()
+        if (activeMarker == null && !scrubbing) invalidate()
     }
 
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
@@ -75,9 +78,11 @@ class SectionTimelineView @JvmOverloads constructor(
         markers.forEach { section ->
             val markerFraction = (section.startMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
             val x = left + (right - left) * markerFraction
-            val isActive = section.startMs == activeStart
-            val radius = context.dp(if (isActive) 7f else 5f).toFloat()
+            val isDragging = section.id == activeMarker?.id
+            val isActive = section.startMs == activeStart || isDragging
+            val radius = context.dp(if (isActive) 8f else 5f).toFloat()
             markerPaint.color = context.sectionColor(section.name)
+            markerStroke.color = if (isDragging) Palette.GOLD else Palette.TEXT
             canvas.drawCircle(x, centerY, radius, markerPaint)
             canvas.drawCircle(x, centerY, radius, markerStroke)
         }
@@ -89,16 +94,49 @@ class SectionTimelineView @JvmOverloads constructor(
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
         when (event.actionMasked) {
-            MotionEvent.ACTION_DOWN, MotionEvent.ACTION_MOVE -> {
-                dragging = true
-                seekToTouch(event.x)
+            MotionEvent.ACTION_DOWN -> {
+                parent?.requestDisallowInterceptTouchEvent(true)
+                val marker = markerAt(event.x)
+                if (marker != null) {
+                    activeMarker = marker
+                    activeMarkerOriginalStart = marker.startMs
+                    invalidate()
+                } else {
+                    scrubbing = true
+                    seekToTouch(event.x)
+                }
+                return true
+            }
+            MotionEvent.ACTION_MOVE -> {
+                val marker = activeMarker
+                if (marker != null) {
+                    moveMarker(marker, event.x)
+                } else if (scrubbing) {
+                    seekToTouch(event.x)
+                }
                 return true
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                if (dragging) seekToTouch(event.x)
-                dragging = false
-                invalidate()
-                if (event.actionMasked == MotionEvent.ACTION_UP) performClick()
+                parent?.requestDisallowInterceptTouchEvent(false)
+                val marker = activeMarker
+                if (marker != null) {
+                    val moved = marker.copy(startMs = msAt(event.x))
+                    activeMarker = null
+                    if (event.actionMasked == MotionEvent.ACTION_UP) {
+                        onMarkerMoved?.invoke(moved, moved.startMs)
+                    } else {
+                        markers = markers.map {
+                            if (it.id == moved.id) it.copy(startMs = activeMarkerOriginalStart) else it
+                        }.sortedBy { it.startMs }
+                    }
+                    invalidate()
+                    if (event.actionMasked == MotionEvent.ACTION_UP) performClick()
+                } else {
+                    if (scrubbing && event.actionMasked == MotionEvent.ACTION_UP) seekToTouch(event.x)
+                    scrubbing = false
+                    invalidate()
+                    if (event.actionMasked == MotionEvent.ACTION_UP) performClick()
+                }
                 return true
             }
         }
@@ -110,13 +148,42 @@ class SectionTimelineView @JvmOverloads constructor(
         return true
     }
 
-    private fun seekToTouch(x: Float) {
+    private fun markerAt(x: Float): Section? {
+        if (onMarkerMoved == null || markers.isEmpty()) return null
+        val nearest = markers.minByOrNull { kotlin.math.abs(markerX(it) - x) } ?: return null
+        return nearest.takeIf { kotlin.math.abs(markerX(it) - x) <= context.dp(18f).toFloat() }
+    }
+
+    private fun markerX(section: Section): Float {
         val padding = context.dp(8f).toFloat()
         val left = padding
         val right = width - padding
-        if (right <= left) return
+        if (right <= left) return left
+        val fraction = (section.startMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
+        return left + (right - left) * fraction
+    }
+
+    private fun moveMarker(marker: Section, x: Float) {
+        val updated = marker.copy(startMs = msAt(x))
+        val index = markers.indexOfFirst { it.id == marker.id }
+        if (index < 0) return
+        markers = markers.toMutableList().also { it[index] = updated }.sortedBy { it.startMs }
+        activeMarker = updated
+        invalidate()
+    }
+
+    private fun msAt(x: Float): Long {
+        val padding = context.dp(8f).toFloat()
+        val left = padding
+        val right = width - padding
+        if (right <= left) return 0L
         val fraction = ((x - left) / (right - left)).coerceIn(0f, 1f)
-        positionMs = (durationMs * fraction).toLong()
+        val raw = (durationMs * fraction).toLong()
+        return ((raw + 50L) / 100L * 100L).coerceIn(0L, durationMs)
+    }
+
+    private fun seekToTouch(x: Float) {
+        positionMs = msAt(x)
         onSeek?.invoke(positionMs)
         invalidate()
     }

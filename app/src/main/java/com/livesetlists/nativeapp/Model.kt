@@ -10,8 +10,14 @@ data class Song(
     val originalKey: String,
     val musicalKey: String,
     val stageNotes: String = "",
-    val syncId: String = ""
-)
+    val syncId: String = "",
+    val metadataModified: Boolean = false,
+    val sectionsModified: Boolean = false,
+    val chordsModified: Boolean = false
+) {
+    val hasLocalEdits: Boolean
+        get() = metadataModified || sectionsModified || chordsModified
+}
 
 data class Section(val id: Long, val songId: Long, val name: String, val startMs: Long, val endMs: Long?)
 data class Chord(

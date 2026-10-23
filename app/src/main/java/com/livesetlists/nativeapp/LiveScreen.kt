@@ -697,14 +697,14 @@ class LiveScreen(context: Context, private val db: LocalDb) : LinearLayout(conte
         val index = chords.indexOfLast { it.startSeconds <= seconds }
         val active = chords.getOrNull(index)
         val shift = baseTranspose() + transposeSteps
-        currentChord.text = active?.let { Transpose.chord(it.note, shift) } ?: "—"
+        currentChord.text = active?.let { Transpose.chord(it.noteFmt.ifBlank { it.note }, shift) } ?: "—"
         keyPill.text = "Tom ${displayedKey()}"
         transposePill.text = if (transposeSteps >= 0) "+$transposeSteps" else transposeSteps.toString()
 
         nextChords.removeAllViews()
         chords.drop(index + 1).take(5).forEach { chord ->
             nextChords.addView(
-                label(Transpose.chord(chord.note, shift), 14f, Palette.ACCENT, bold = true).apply {
+                label(Transpose.chord(chord.noteFmt.ifBlank { chord.note }, shift), 14f, Palette.ACCENT, bold = true).apply {
                     setPadding(context.dp(14f), context.dp(8f), context.dp(14f), context.dp(8f))
                     background = context.rounded(Palette.SURFACE_SOFT, 50f)
                 }
@@ -716,7 +716,7 @@ class LiveScreen(context: Context, private val db: LocalDb) : LinearLayout(conte
             if (nextChords.childCount == 0) {
                 upcoming.forEach { chord ->
                     nextChords.addView(
-                        label(Transpose.chord(chord.note, shift), 14f, Palette.ACCENT, bold = true).apply {
+                        label(Transpose.chord(chord.noteFmt.ifBlank { chord.note }, shift), 14f, Palette.ACCENT, bold = true).apply {
                             setPadding(context.dp(14f), context.dp(8f), context.dp(14f), context.dp(8f))
                             background = context.rounded(Palette.SURFACE_SOFT, 50f)
                         }

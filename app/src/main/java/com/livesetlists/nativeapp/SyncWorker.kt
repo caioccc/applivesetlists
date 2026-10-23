@@ -81,7 +81,10 @@ class SyncWorker(context: Context, params: WorkerParameters) : CoroutineWorker(c
                 remote = remote,
                 localId = match?.id,
                 target = target,
-                needDownload = remote.audioAvailable && !localValid
+                needDownload = remote.audioAvailable && !localValid,
+                preserveMetadata = match?.metadataModified == true,
+                preserveSections = match?.sectionsModified == true,
+                preserveChords = match?.chordsModified == true
             )
         }
 
@@ -99,6 +102,7 @@ class SyncWorker(context: Context, params: WorkerParameters) : CoroutineWorker(c
 
         var songsUpdated = 0
         var downloads = 0
+        var preserved = 0
         val songIdsBySync = mutableMapOf<String, Long>()
         for (plan in plans) {
             if (plan.needDownload) {
@@ -123,20 +127,26 @@ class SyncWorker(context: Context, params: WorkerParameters) : CoroutineWorker(c
                 originalKey = plan.remote.originalKey,
                 musicalKey = plan.remote.musicalKey,
                 stageNotes = plan.remote.stageNotes,
-                preferredId = plan.localId
+                preferredId = plan.localId,
+                preserveMetadata = plan.preserveMetadata
             )
-            db.replaceSections(
-                songId,
-                plan.remote.sections.map { section ->
-                    Section(0, songId, section.name, section.startMs, section.endMs)
-                }
-            )
-            db.replaceChords(
-                songId,
-                plan.remote.chords.map { chord ->
-                    Chord(chord.note, chord.start, chord.end, chord.noteFmt, chord.tempo)
-                }
-            )
+            if (!plan.preserveSections) {
+                db.replaceSections(
+                    songId,
+                    plan.remote.sections.map { section ->
+                        Section(0, songId, section.name, section.startMs, section.endMs)
+                    }
+                )
+            }
+            if (!plan.preserveChords) {
+                db.replaceChords(
+                    songId,
+                    plan.remote.chords.map { chord ->
+                        Chord(chord.note, chord.start, chord.end, chord.noteFmt, chord.tempo)
+                    }
+                )
+            }
+            if (plan.preserveMetadata || plan.preserveSections || plan.preserveChords) preserved++
             songIdsBySync[plan.remote.syncId] = songId
             songsUpdated++
             maybeUpdateNotification()
@@ -167,7 +177,8 @@ class SyncWorker(context: Context, params: WorkerParameters) : CoroutineWorker(c
             KEY_SONGS to songsUpdated,
             KEY_SETLISTS to setlistsUpdated,
             KEY_DOWNLOADS to downloads,
-            KEY_SKIPPED to skipped
+            KEY_SKIPPED to skipped,
+            KEY_PRESERVED to preserved
         )
     }
 
@@ -326,7 +337,10 @@ class SyncWorker(context: Context, params: WorkerParameters) : CoroutineWorker(c
         val remote: RemoteSong,
         val localId: Long?,
         val target: File,
-        val needDownload: Boolean
+        val needDownload: Boolean,
+        val preserveMetadata: Boolean,
+        val preserveSections: Boolean,
+        val preserveChords: Boolean
     )
 
     companion object {
@@ -338,5 +352,6 @@ class SyncWorker(context: Context, params: WorkerParameters) : CoroutineWorker(c
         const val KEY_SETLISTS = "setlists"
         const val KEY_DOWNLOADS = "downloads"
         const val KEY_SKIPPED = "skipped"
+        const val KEY_PRESERVED = "preserved"
     }
 }

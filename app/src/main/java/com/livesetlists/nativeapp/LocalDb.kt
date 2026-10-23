@@ -1,12 +1,12 @@
-﻿package com.livesetlists.nativeapp
+package com.livesetlists.nativeapp
 
 import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
 
-class LocalDb(context: Context) : SQLiteOpenHelper(context, "live-setlists.sqlite3", null, 3) {
+class LocalDb(context: Context) : SQLiteOpenHelper(context, "live-setlists.sqlite3", null, 4) {
     override fun onCreate(db: SQLiteDatabase) {
-        db.execSQL("CREATE TABLE songs (id INTEGER PRIMARY KEY AUTOINCREMENT, file_path TEXT UNIQUE NOT NULL, title TEXT NOT NULL, artist TEXT DEFAULT '', duration_ms INTEGER DEFAULT 0, bpm INTEGER DEFAULT 120, original_key TEXT DEFAULT '', musical_key TEXT DEFAULT '', stage_notes TEXT DEFAULT '', sync_id TEXT DEFAULT '')")
+        db.execSQL("CREATE TABLE songs (id INTEGER PRIMARY KEY AUTOINCREMENT, file_path TEXT UNIQUE NOT NULL, title TEXT NOT NULL, artist TEXT DEFAULT '', duration_ms INTEGER DEFAULT 0, bpm INTEGER DEFAULT 120, original_key TEXT DEFAULT '', musical_key TEXT DEFAULT '', stage_notes TEXT DEFAULT '', sync_id TEXT DEFAULT '', local_metadata_modified INTEGER DEFAULT 0, local_sections_modified INTEGER DEFAULT 0, local_chords_modified INTEGER DEFAULT 0)")
         db.execSQL("CREATE TABLE sections (id INTEGER PRIMARY KEY AUTOINCREMENT, song_id INTEGER NOT NULL, name TEXT NOT NULL, start_ms INTEGER NOT NULL, end_ms INTEGER)")
         db.execSQL("CREATE TABLE chords (id INTEGER PRIMARY KEY AUTOINCREMENT, song_id INTEGER NOT NULL, note TEXT NOT NULL, start_seconds REAL NOT NULL, end_seconds REAL NOT NULL, note_fmt TEXT DEFAULT '', tempo INTEGER)")
         db.execSQL("CREATE TABLE setlists (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT UNIQUE NOT NULL, notes TEXT DEFAULT '', sync_id TEXT DEFAULT '')")
@@ -24,6 +24,11 @@ class LocalDb(context: Context) : SQLiteOpenHelper(context, "live-setlists.sqlit
             runCatching { db.execSQL("ALTER TABLE chords ADD COLUMN tempo INTEGER") }
             runCatching { db.execSQL("ALTER TABLE setlists ADD COLUMN sync_id TEXT DEFAULT ''") }
             createSyncIndexes(db)
+        }
+        if (oldVersion < 4) {
+            runCatching { db.execSQL("ALTER TABLE songs ADD COLUMN local_metadata_modified INTEGER DEFAULT 0") }
+            runCatching { db.execSQL("ALTER TABLE songs ADD COLUMN local_sections_modified INTEGER DEFAULT 0") }
+            runCatching { db.execSQL("ALTER TABLE songs ADD COLUMN local_chords_modified INTEGER DEFAULT 0") }
         }
     }
 
@@ -52,7 +57,10 @@ class LocalDb(context: Context) : SQLiteOpenHelper(context, "live-setlists.sqlit
         originalKey = c.getString(c.getColumnIndexOrThrow("original_key")) ?: "",
         musicalKey = c.getString(c.getColumnIndexOrThrow("musical_key")) ?: "",
         stageNotes = c.getString(c.getColumnIndexOrThrow("stage_notes")) ?: "",
-        syncId = c.getString(c.getColumnIndexOrThrow("sync_id")) ?: ""
+        syncId = c.getString(c.getColumnIndexOrThrow("sync_id")) ?: "",
+        metadataModified = c.getInt(c.getColumnIndexOrThrow("local_metadata_modified")) != 0,
+        sectionsModified = c.getInt(c.getColumnIndexOrThrow("local_sections_modified")) != 0,
+        chordsModified = c.getInt(c.getColumnIndexOrThrow("local_chords_modified")) != 0
     )
 
     fun importSong(path: String, title: String = java.io.File(path).nameWithoutExtension, durationMs: Long = 0L): Long {
@@ -74,15 +82,48 @@ class LocalDb(context: Context) : SQLiteOpenHelper(context, "live-setlists.sqlit
 
     fun updateSong(id: Long, title: String, artist: String, bpm: Int, key: String, stageNotes: String = "") {
         writableDatabase.execSQL(
-            "UPDATE songs SET title=?,artist=?,bpm=?,musical_key=?,stage_notes=? WHERE id=?",
+            "UPDATE songs SET title=?,artist=?,bpm=?,musical_key=?,stage_notes=?,local_metadata_modified=1 WHERE id=?",
             arrayOf(title, artist, bpm, key, stageNotes, id)
         )
     }
 
     fun updateImportedMetadata(id: Long, title: String, artist: String, bpm: Int, originalKey: String, musicalKey: String) {
         writableDatabase.execSQL(
-            "UPDATE songs SET title=?,artist=?,bpm=?,original_key=?,musical_key=? WHERE id=?",
+            "UPDATE songs SET title=?,artist=?,bpm=?,original_key=?,musical_key=?,local_metadata_modified=1 WHERE id=?",
             arrayOf(title, artist, bpm, originalKey, musicalKey, id)
+        )
+    }
+
+    fun updateSongDuration(id: Long, durationMs: Long) {
+        if (durationMs <= 0L) return
+        writableDatabase.execSQL(
+            "UPDATE songs SET duration_ms=? WHERE id=?",
+            arrayOf(durationMs, id)
+        )
+    }
+
+    fun clearLocalModifications(id: Long) {
+        writableDatabase.execSQL(
+            "UPDATE songs SET local_metadata_modified=0, local_sections_modified=0, local_chords_modified=0 WHERE id=?",
+            arrayOf(id)
+        )
+    }
+
+    private fun markLocalFlags(
+        songId: Long,
+        metadata: Boolean = false,
+        sections: Boolean = false,
+        chords: Boolean = false
+    ) {
+        val updates = buildList {
+            if (metadata) add("local_metadata_modified=1")
+            if (sections) add("local_sections_modified=1")
+            if (chords) add("local_chords_modified=1")
+        }
+        if (updates.isEmpty()) return
+        writableDatabase.execSQL(
+            "UPDATE songs SET ${updates.joinToString()} WHERE id=?",
+            arrayOf(songId)
         )
     }
 
@@ -101,7 +142,8 @@ class LocalDb(context: Context) : SQLiteOpenHelper(context, "live-setlists.sqlit
         originalKey: String,
         musicalKey: String,
         stageNotes: String,
-        preferredId: Long? = null
+        preferredId: Long? = null,
+        preserveMetadata: Boolean = false
     ): Long {
         val id = preferredId
             ?: songBySyncId(syncId)?.id
@@ -118,10 +160,17 @@ class LocalDb(context: Context) : SQLiteOpenHelper(context, "live-setlists.sqlit
                 it.getLong(0)
             }
         }
-        writableDatabase.execSQL(
-            "UPDATE songs SET file_path=?,title=?,artist=?,duration_ms=?,bpm=?,original_key=?,musical_key=?,stage_notes=?,sync_id=? WHERE id=?",
-            arrayOf(path, title, artist, durationMs, bpm, originalKey, musicalKey, stageNotes, syncId, id)
-        )
+        if (preserveMetadata) {
+            writableDatabase.execSQL(
+                "UPDATE songs SET file_path=?,duration_ms=?,sync_id=? WHERE id=?",
+                arrayOf(path, durationMs, syncId, id)
+            )
+        } else {
+            writableDatabase.execSQL(
+                "UPDATE songs SET file_path=?,title=?,artist=?,duration_ms=?,bpm=?,original_key=?,musical_key=?,stage_notes=?,sync_id=? WHERE id=?",
+                arrayOf(path, title, artist, durationMs, bpm, originalKey, musicalKey, stageNotes, syncId, id)
+            )
+        }
         return id
     }
 
@@ -129,21 +178,33 @@ class LocalDb(context: Context) : SQLiteOpenHelper(context, "live-setlists.sqlit
         buildList { while (c.moveToNext()) add(Section(c.getLong(0), c.getLong(1), c.getString(2), c.getLong(3), if (c.isNull(4)) null else c.getLong(4))) }
     }
 
-    fun addSection(songId: Long, name: String, startMs: Long, endMs: Long?) {
+    fun addSection(songId: Long, name: String, startMs: Long, endMs: Long?, markLocal: Boolean = true) {
         writableDatabase.execSQL("INSERT INTO sections(song_id,name,start_ms,end_ms) VALUES(?,?,?,?)", arrayOf(songId, name, startMs, endMs))
+        if (markLocal) markLocalFlags(songId, sections = true)
     }
 
-    fun updateSection(id: Long, name: String, startMs: Long, endMs: Long?) {
+    fun updateSection(id: Long, name: String, startMs: Long, endMs: Long?, markLocal: Boolean = true) {
         writableDatabase.execSQL("UPDATE sections SET name=?,start_ms=?,end_ms=? WHERE id=?", arrayOf(name, startMs, endMs, id))
+        if (markLocal) sectionSongId(id)?.let { markLocalFlags(it, sections = true) }
     }
 
-    fun deleteSection(id: Long) = writableDatabase.delete("sections", "id=?", arrayOf(id.toString())).let { }
+    fun deleteSection(id: Long, markLocal: Boolean = true) {
+        val songId = sectionSongId(id)
+        writableDatabase.delete("sections", "id=?", arrayOf(id.toString()))
+        if (markLocal && songId != null) markLocalFlags(songId, sections = true)
+    }
 
-    fun replaceSections(songId: Long, sections: List<Section>) {
+    private fun sectionSongId(id: Long): Long? = readableDatabase.rawQuery(
+        "SELECT song_id FROM sections WHERE id=?",
+        arrayOf(id.toString())
+    ).use { c -> if (c.moveToFirst()) c.getLong(0) else null }
+
+    fun replaceSections(songId: Long, sections: List<Section>, markLocal: Boolean = false) {
         writableDatabase.delete("sections", "song_id=?", arrayOf(songId.toString()))
         sections.forEach { section ->
-            addSection(songId, section.name, section.startMs, section.endMs)
+            addSection(songId, section.name, section.startMs, section.endMs, markLocal = false)
         }
+        if (markLocal) markLocalFlags(songId, sections = true)
     }
 
     fun chords(songId: Long): List<Chord> = readableDatabase.rawQuery(
@@ -166,7 +227,7 @@ class LocalDb(context: Context) : SQLiteOpenHelper(context, "live-setlists.sqlit
         }
     }
 
-    fun replaceChords(songId: Long, chords: List<Chord>) {
+    fun replaceChords(songId: Long, chords: List<Chord>, markLocal: Boolean = false) {
         writableDatabase.delete("chords", "song_id=?", arrayOf(songId.toString()))
         chords.forEach { chord ->
             writableDatabase.execSQL(
@@ -174,6 +235,7 @@ class LocalDb(context: Context) : SQLiteOpenHelper(context, "live-setlists.sqlit
                 arrayOf(songId, chord.note, chord.startSeconds, chord.endSeconds, chord.noteFmt, chord.tempo)
             )
         }
+        if (markLocal) markLocalFlags(songId, chords = true)
     }
 
     fun setlists(): List<Setlist> = readableDatabase.rawQuery("SELECT id,name,notes,sync_id FROM setlists ORDER BY name", null).use { c ->
