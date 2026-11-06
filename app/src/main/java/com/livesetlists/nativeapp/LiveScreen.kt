@@ -4,17 +4,22 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.ServiceConnection
-import android.content.res.ColorStateList
 import android.content.res.Configuration
 import android.graphics.Typeface
+import android.graphics.drawable.ClipDrawable
+import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.LayerDrawable
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.SystemClock
 import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.HapticFeedbackConstants
+import android.view.MotionEvent
 import android.view.View
-import android.view.ViewGroup
+import android.view.ViewConfiguration
 import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -33,9 +38,7 @@ class LiveScreen(context: Context, private val db: LocalDb) : LinearLayout(conte
     private var setlists: List<Setlist> = emptyList()
     private var selectedSong: Song? = null
     private var sections: List<Section> = emptyList()
-    private var chords: List<Chord> = emptyList()
     private var activeSetlistId = 0L
-    private var transposeSteps = 0
     private var bpm = 120
 
     private var musicMuted = true
@@ -45,14 +48,19 @@ class LiveScreen(context: Context, private val db: LocalDb) : LinearLayout(conte
     private var countInEnabled = true
 
     private var activeSectionId: Long? = null
-    private var chordIndex = -1
+    private var selectedSectionId: Long? = null
+    private var lastSectionTouchAt = 0L
     private var lastDuration = 0L
     private var lastPlaying: Boolean? = null
     private var beatToken = 0
+    private var pendingSeekTargetMs: Long? = null
+    private var pendingSeekStartedAt = 0L
 
     private lateinit var content: LinearLayout
     private lateinit var leftColumn: LinearLayout
     private lateinit var rightColumn: LinearLayout
+    private lateinit var rightContent: LinearLayout
+    private var sectionScroll: ScrollView? = null
     private val isLandscape: Boolean
         get() = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
     private lateinit var setlistName: TextView
@@ -62,14 +70,9 @@ class LiveScreen(context: Context, private val db: LocalDb) : LinearLayout(conte
     private lateinit var metaCount: TextView
     private lateinit var metaDuration: TextView
 
-    private lateinit var sectionCard: LinearLayout
-    private lateinit var sectionName: TextView
-    private lateinit var sectionInfo: TextView
-    private lateinit var nextSections: LinearLayout
-    private lateinit var currentChord: TextView
-    private lateinit var nextChords: LinearLayout
-    private lateinit var keyPill: TextView
-    private lateinit var transposePill: TextView
+    private lateinit var sectionsList: LinearLayout
+    private lateinit var sectionsInfo: TextView
+    private val sectionViews = mutableMapOf<Long, View>()
     private lateinit var bpmValue: TextView
     private lateinit var timeline: SectionTimelineView
     private lateinit var elapsed: TextView
@@ -81,6 +84,7 @@ class LiveScreen(context: Context, private val db: LocalDb) : LinearLayout(conte
     private lateinit var musicMute: TextView
     private lateinit var clickMute: TextView
     private lateinit var padMute: TextView
+    private lateinit var padKeyValue: TextView
     private lateinit var beatDot: View
     private lateinit var loopSwitch: SwitchCompat
     private lateinit var countSwitch: SwitchCompat
@@ -136,6 +140,7 @@ class LiveScreen(context: Context, private val db: LocalDb) : LinearLayout(conte
         setPadding(context.dp(16f), context.dp(8f), context.dp(16f), 0)
         buildTop()
         buildContent()
+        buildTimeline()
         buildTransport()
         refreshLibrary(selectFirst = true)
         val intent = Intent(context, LiveAudioService::class.java)
@@ -174,6 +179,10 @@ class LiveScreen(context: Context, private val db: LocalDb) : LinearLayout(conte
     }
 
     private fun buildTop() {
+        if (isLandscape) {
+            buildTopLandscape()
+            return
+        }
         val top = LinearLayout(context).apply {
             orientation = HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -197,14 +206,14 @@ class LiveScreen(context: Context, private val db: LocalDb) : LinearLayout(conte
         top.addView(songsButton)
         addView(top, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
 
-        songTitle = label("Selecione uma música", if (isLandscape) 21f else 27f, Palette.TEXT, bold = true).apply {
+        songTitle = label("Selecione uma música", 27f, Palette.TEXT, bold = true).apply {
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.MARQUEE
             marqueeRepeatLimit = -1
             isSelected = true
             setSingleLine(true)
             setHorizontallyScrolling(true)
-            setPadding(0, context.dp(if (isLandscape) 3f else 10f), 0, 0)
+            setPadding(0, context.dp(10f), 0, 0)
         }
         addView(songTitle, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
 
@@ -223,139 +232,193 @@ class LiveScreen(context: Context, private val db: LocalDb) : LinearLayout(conte
         meta.addView(metaDuration)
         addView(meta)
 
-        stageNotes = label("", if (isLandscape) 12f else 13f, Palette.GOLD).apply {
-            maxLines = if (isLandscape) 1 else 2
+        stageNotes = label("", 13f, Palette.GOLD).apply {
+            maxLines = 2
             ellipsize = TextUtils.TruncateAt.END
-            setPadding(0, context.dp(if (isLandscape) 2f else 4f), 0, context.dp(if (isLandscape) 2f else 4f))
+            setPadding(0, context.dp(4f), 0, context.dp(4f))
+        }
+        addView(stageNotes)
+    }
+
+    private fun buildTopLandscape() {
+        songTitle = label("Selecione uma música", 21f, Palette.TEXT, bold = true).apply {
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.MARQUEE
+            marqueeRepeatLimit = -1
+            isSelected = true
+            setSingleLine(true)
+            setHorizontallyScrolling(true)
+            setPadding(0, context.dp(2f), 0, 0)
+        }
+        val songsButton = label("Músicas", 13f, Palette.TEXT, bold = true).apply {
+            gravity = Gravity.CENTER
+            setPadding(context.dp(14f), context.dp(5f), context.dp(14f), context.dp(5f))
+            background = context.rounded(Palette.SURFACE_RAISED, 50f, Palette.BORDER, 1f)
+            clickable(this) { openSongSheet() }
+        }
+        val titleRow = LinearLayout(context).apply {
+            orientation = HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        titleRow.addView(songTitle, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+            marginEnd = context.dp(12f)
+        })
+        titleRow.addView(songsButton)
+        addView(titleRow, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+
+        songSubtitle = label("", 12f, Palette.TEXT_DIM).apply {
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        setlistName = label("TODAS AS MÚSICAS", 10f, Palette.MUTED, bold = true).apply {
+            letterSpacing = 0.08f
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        val infoRow = LinearLayout(context).apply {
+            orientation = HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        infoRow.addView(songSubtitle, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+            marginEnd = context.dp(12f)
+        })
+        infoRow.addView(setlistName, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 0.55f))
+        addView(infoRow, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+
+        metaCount = context.pill("0 músicas")
+        metaDuration = context.pill("0:00", Palette.SURFACE_SOFT, Palette.ACCENT)
+
+        stageNotes = label("", 12f, Palette.GOLD).apply {
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            setPadding(0, context.dp(2f), 0, context.dp(2f))
         }
         addView(stageNotes)
     }
 
     private fun buildContent() {
-        val scroll = ScrollView(context).apply {
-            isFillViewport = true
-            clipToPadding = false
-            overScrollMode = View.OVER_SCROLL_NEVER
-        }
-        content = LinearLayout(context).apply {
-            orientation = VERTICAL
-            setPadding(0, context.dp(4f), 0, context.dp(8f))
-        }
-        scroll.addView(content)
-
-        val columns = LinearLayout(context).apply {
-            orientation = if (isLandscape) HORIZONTAL else VERTICAL
-            gravity = Gravity.TOP
-            isBaselineAligned = false
-        }
-        leftColumn = LinearLayout(context).apply { orientation = VERTICAL }
-        rightColumn = LinearLayout(context).apply { orientation = VERTICAL }
-        val leftParams = if (isLandscape) {
-            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-        } else {
-            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
-        }
-        val rightParams = if (isLandscape) {
-            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginStart = context.dp(12f)
+        if (isLandscape) {
+            val columns = LinearLayout(context).apply {
+                orientation = HORIZONTAL
+                gravity = Gravity.TOP
+                isBaselineAligned = false
             }
+            leftColumn = LinearLayout(context).apply { orientation = VERTICAL }
+            rightColumn = LinearLayout(context).apply { orientation = VERTICAL }
+            columns.addView(
+                leftColumn,
+                LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1.15f)
+            )
+            columns.addView(
+                rightColumn,
+                LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 0.85f).apply {
+                    marginStart = context.dp(12f)
+                }
+            )
+            addView(columns, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
+
+            buildSectionPanel(leftColumn, scrollable = true)
+
+            val rightScroll = ScrollView(context).apply {
+                isFillViewport = true
+                clipToPadding = false
+                overScrollMode = View.OVER_SCROLL_NEVER
+            }
+            rightContent = LinearLayout(context).apply {
+                orientation = VERTICAL
+                setPadding(0, context.dp(2f), 0, context.dp(12f))
+            }
+            rightScroll.addView(rightContent)
+            rightColumn.addView(
+                rightScroll,
+                LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
+            )
+            buildRightPanel(rightContent)
         } else {
-            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+            val scroll = ScrollView(context).apply {
+                isFillViewport = true
+                clipToPadding = false
+                overScrollMode = View.OVER_SCROLL_NEVER
+            }
+            content = LinearLayout(context).apply {
+                orientation = VERTICAL
+                setPadding(0, context.dp(4f), 0, context.dp(8f))
+            }
+            scroll.addView(content)
+            leftColumn = content
+            rightContent = content
+            buildSectionPanel(content, scrollable = false)
+            buildRightPanel(content)
+            addView(scroll, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
         }
-        columns.addView(leftColumn, leftParams)
-        columns.addView(rightColumn, rightParams)
-        content.addView(columns, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+    }
 
-        sectionCard = LinearLayout(context).apply {
-            orientation = VERTICAL
-            gravity = Gravity.CENTER
-            setPadding(context.dp(18f), context.dp(if (isLandscape) 8f else 12f), context.dp(18f), context.dp(if (isLandscape) 8f else 12f))
-            minimumHeight = context.dp(if (isLandscape) 104f else 142f)
-        }
-        sectionCard.asCard(Palette.SECTION_DEFAULT, 24f, 0x33FFFFFF)
-        val tag = label("SEÇÃO ATUAL", 11f, 0xCCFFFFFF.toInt(), bold = true).apply { letterSpacing = 0.16f }
-        sectionName = label("Sem seções", if (isLandscape) 30f else 38f, Palette.TEXT, bold = true).apply {
-            gravity = Gravity.CENTER
-            maxLines = 2
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, if (isLandscape) 30f else 38f)
-        }
-        sectionInfo = label("Adicione marcadores na aba Marcadores", 12f, 0xCCFFFFFF.toInt()).apply {
-            gravity = Gravity.CENTER
-            maxLines = 1
-        }
-        sectionCard.addView(tag, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT))
-        sectionCard.addView(sectionName, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
-        sectionCard.addView(sectionInfo, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT))
-        addBlock(sectionCard, 0f)
-
-        val nextLabel = label("PRÓXIMAS SEÇÕES", 11f, Palette.MUTED, bold = true).apply { letterSpacing = 0.12f }
-        addBlock(nextLabel, 12f)
-        nextSections = LinearLayout(context).apply { orientation = HORIZONTAL }
-        val nextScroll = HorizontalScrollView(context).apply {
-            isHorizontalScrollBarEnabled = false
-            overScrollMode = View.OVER_SCROLL_NEVER
-        }
-        nextScroll.addView(nextSections)
-        addBlock(nextScroll, 4f)
-
-        val harmony = LinearLayout(context).apply {
-            orientation = VERTICAL
-            setPadding(context.dp(16f), context.dp(12f), context.dp(16f), context.dp(14f))
-        }
-        harmony.asCard()
-        val harmonyHeader = LinearLayout(context).apply {
+    private fun buildSectionPanel(container: LinearLayout, scrollable: Boolean) {
+        val header = LinearLayout(context).apply {
             orientation = HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, context.dp(2f), 0, 0)
         }
-        harmonyHeader.addView(label("HARMONIA", 11f, Palette.MUTED, bold = true).apply { letterSpacing = 0.12f })
-        harmonyHeader.addView(horizontalSpace())
-        harmonyHeader.addView(pillButton("Tom −") { changeTranspose(-1) })
-        harmonyHeader.addView(spaceView(6f))
-        transposePill = context.pill("0", Palette.SURFACE_SOFT, Palette.ACCENT).apply { gravity = Gravity.CENTER }
-        harmonyHeader.addView(transposePill)
-        harmonyHeader.addView(spaceView(6f))
-        harmonyHeader.addView(pillButton("Tom +") { changeTranspose(1) })
-        harmony.addView(harmonyHeader)
+        header.addView(label("SEÇÕES", 12f, Palette.MUTED, bold = true).apply { letterSpacing = 0.14f })
+        header.addView(horizontalSpace())
+        sectionsInfo = label("Sem seções", 12f, Palette.ACCENT, bold = true)
+        header.addView(sectionsInfo)
+        container.addView(
+            header,
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+        )
 
-        currentChord = label("—", if (isLandscape) 42f else 58f, Palette.TEXT, bold = true).apply {
-            gravity = Gravity.CENTER
-            setPadding(0, context.dp(if (isLandscape) 0f else 4f), 0, context.dp(2f))
+        val hint = label("Toque para selecionar  •  duplo toque para buscar", 11f, Palette.MUTED).apply {
+            setPadding(0, context.dp(if (isLandscape) 2f else 4f), 0, context.dp(if (isLandscape) 5f else 8f))
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
         }
-        harmony.addView(currentChord, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+        container.addView(hint)
 
-        val keyRow = LinearLayout(context).apply {
-            orientation = HORIZONTAL
-            gravity = Gravity.CENTER
+        sectionsList = LinearLayout(context).apply { orientation = VERTICAL }
+        if (scrollable) {
+            val listScroll = ScrollView(context).apply {
+                isFillViewport = true
+                clipToPadding = false
+                overScrollMode = View.OVER_SCROLL_NEVER
+            }
+            listScroll.addView(sectionsList)
+            sectionScroll = listScroll
+            container.addView(
+                listScroll,
+                LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
+            )
+        } else {
+            sectionScroll = null
+            container.addView(
+                sectionsList,
+                LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+            )
         }
-        keyPill = context.pill("Tom —", Palette.SURFACE_SOFT, Palette.ACCENT)
-        keyRow.addView(keyPill)
-        harmony.addView(keyRow)
+    }
 
-        val nextChordLabel = label("PRÓXIMOS ACORDES", 11f, Palette.MUTED, bold = true).apply {
-            letterSpacing = 0.12f
-            setPadding(0, context.dp(8f), 0, context.dp(4f))
-        }
-        harmony.addView(nextChordLabel)
-        nextChords = LinearLayout(context).apply { orientation = HORIZONTAL }
-        val chordScroll = HorizontalScrollView(context).apply {
-            isHorizontalScrollBarEnabled = false
-            overScrollMode = View.OVER_SCROLL_NEVER
-        }
-        chordScroll.addView(nextChords)
-        harmony.addView(chordScroll)
-        addBlock(harmony, 12f)
+    private fun buildRightPanel(container: LinearLayout) {
+        addBlock(buildMixCard(), 0f, container)
+        addBlock(buildOptionsCard(), 12f, container)
+    }
 
+    private fun buildTimeline() {
         val timelineCard = LinearLayout(context).apply {
             orientation = VERTICAL
-            setPadding(context.dp(14f), context.dp(10f), context.dp(14f), context.dp(6f))
+            setPadding(
+                context.dp(16f),
+                context.dp(if (isLandscape) 7f else 10f),
+                context.dp(16f),
+                context.dp(if (isLandscape) 6f else 8f)
+            )
         }
         timelineCard.asCard()
         val timelineHeader = LinearLayout(context).apply {
             orientation = HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        elapsed = label("0:00", 15f, Palette.TEXT, bold = true)
-        totalTime = label("0:00", 15f, Palette.MUTED, bold = true)
+        elapsed = label("0:00", 18f, Palette.TEXT, bold = true)
+        totalTime = label("0:00", 18f, Palette.MUTED, bold = true)
         timelineHeader.addView(elapsed)
         timelineHeader.addView(horizontalSpace())
         timelineHeader.addView(label("LINHA DO TEMPO", 10f, Palette.MUTED, bold = true).apply { letterSpacing = 0.12f })
@@ -364,24 +427,40 @@ class LiveScreen(context: Context, private val db: LocalDb) : LinearLayout(conte
         timelineCard.addView(timelineHeader)
 
         timeline = SectionTimelineView(context).apply {
+            emphasized = true
             onSeek = { position ->
                 service?.seekTo(position)
                 elapsed.text = formatMs(position)
             }
         }
-        timelineCard.addView(timeline, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, context.dp(36f)))
-        addBlock(timelineCard, if (isLandscape) 0f else 12f, rightColumn)
-
-        addBlock(buildMixCard(), 12f, rightColumn)
-        addBlock(buildOptionsCard(), 12f, rightColumn)
-
-        addView(scroll, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
+        timelineCard.addView(
+            timeline,
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, context.dp(72f)).apply {
+                topMargin = context.dp(2f)
+            }
+        )
+        if (!isLandscape) {
+            timelineCard.addView(label("Arraste para ajustar o andamento  •  bolinhas = seções", 10f, Palette.MUTED).apply {
+                setPadding(0, context.dp(2f), 0, 0)
+            })
+        }
+        addView(
+            timelineCard,
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = context.dp(if (isLandscape) 4f else 6f)
+            }
+        )
     }
 
     private fun buildMixCard(): LinearLayout {
         val mix = LinearLayout(context).apply {
             orientation = VERTICAL
-            setPadding(context.dp(14f), context.dp(12f), context.dp(14f), context.dp(10f))
+            setPadding(
+                context.dp(14f),
+                context.dp(if (isLandscape) 8f else 12f),
+                context.dp(14f),
+                context.dp(if (isLandscape) 8f else 10f)
+            )
         }
         mix.asCard()
         mix.addView(label("MIX DE PALCO", 11f, Palette.MUTED, bold = true).apply { letterSpacing = 0.12f })
@@ -420,8 +499,73 @@ class LiveScreen(context: Context, private val db: LocalDb) : LinearLayout(conte
         padSeek = padRow.first
         padMute = padRow.second
         mix.addView(padRow.third)
+        mix.addView(
+            buildPadToneCard(),
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = context.dp(if (isLandscape) 5f else 8f)
+            }
+        )
         return mix
     }
+
+    private fun buildPadToneCard(): LinearLayout {
+        val card = LinearLayout(context).apply {
+            orientation = HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(context.dp(10f), context.dp(7f), context.dp(10f), context.dp(7f))
+            background = context.rounded(Palette.SURFACE_RAISED, 14f, Palette.BORDER, 1f)
+        }
+        val source = LinearLayout(context).apply {
+            orientation = VERTICAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        source.addView(label("PAD ATUAL", 9f, Palette.MUTED, bold = true).apply { letterSpacing = 0.12f })
+        source.addView(label("Sustentado", 14f, Palette.TEXT, bold = true).apply {
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        })
+        card.addView(
+            source,
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = context.dp(10f)
+            }
+        )
+
+        card.addView(
+            padToneButton("Tom −") { changePadTone(-1) },
+            LinearLayout.LayoutParams(context.dp(82f), context.dp(48f))
+        )
+        padKeyValue = label("Tom: C", 17f, Palette.ACCENT, bold = true).apply {
+            gravity = Gravity.CENTER
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        card.addView(
+            padKeyValue,
+            LinearLayout.LayoutParams(context.dp(92f), context.dp(48f)).apply {
+                marginStart = context.dp(8f)
+                marginEnd = context.dp(8f)
+            }
+        )
+        card.addView(
+            padToneButton("Tom +") { changePadTone(1) },
+            LinearLayout.LayoutParams(context.dp(82f), context.dp(48f))
+        )
+        return card
+    }
+
+    private fun padToneButton(textValue: String, action: () -> Unit): TextView =
+        label(textValue, 16f, Palette.TEXT, bold = true).apply {
+            gravity = Gravity.CENTER
+            minimumHeight = context.dp(48f)
+            setPadding(context.dp(8f), context.dp(8f), context.dp(8f), context.dp(8f))
+            background = context.rounded(Palette.SURFACE_SOFT, 14f, Palette.BORDER, 1f)
+            isFocusable = true
+            clickable(this) {
+                performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                action()
+            }
+        }
 
     private fun volumeRow(
         title: String,
@@ -431,8 +575,9 @@ class LiveScreen(context: Context, private val db: LocalDb) : LinearLayout(conte
         onMute: (Boolean) -> Unit
     ): Triple<SeekBar, TextView, LinearLayout> {
         val wrapper = LinearLayout(context).apply {
-            orientation = VERTICAL
-            setPadding(0, context.dp(8f), 0, 0)
+            orientation = if (isLandscape) HORIZONTAL else VERTICAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, context.dp(if (isLandscape) 2f else 12f), 0, 0)
         }
         val head = LinearLayout(context).apply {
             orientation = HORIZONTAL
@@ -442,28 +587,47 @@ class LiveScreen(context: Context, private val db: LocalDb) : LinearLayout(conte
             beatDot = View(context).apply {
                 background = context.rounded(Palette.BEAT_OFF, 50f)
             }
-            head.addView(beatDot, LinearLayout.LayoutParams(context.dp(10f), context.dp(10f)).apply { marginEnd = context.dp(8f) })
+            head.addView(
+                beatDot,
+                LinearLayout.LayoutParams(context.dp(14f), context.dp(14f)).apply { marginEnd = context.dp(10f) }
+            )
         }
-        head.addView(label(title, 14f, Palette.TEXT, bold = true))
-        head.addView(horizontalSpace())
-        val mute = label(if (title == "Click") "Ativo" else "Ativo", 12f, Palette.ACCENT, bold = true).apply {
-            setPadding(context.dp(12f), context.dp(5f), context.dp(12f), context.dp(5f))
+        head.addView(label(title, if (isLandscape) 15f else 16f, Palette.TEXT, bold = true))
+        val mute = label("Ativo", 14f, Palette.ACCENT, bold = true).apply {
+            gravity = Gravity.CENTER
+            minWidth = context.dp(76f)
+            minimumHeight = context.dp(if (isLandscape) 46f else 48f)
+            setPadding(
+                context.dp(16f),
+                context.dp(if (isLandscape) 8f else 10f),
+                context.dp(16f),
+                context.dp(if (isLandscape) 8f else 10f)
+            )
             background = context.rounded(Palette.SURFACE_SOFT, 50f)
             clickable(this) {
                 val next = text != "Mudo"
                 onMute(next)
             }
         }
-        head.addView(mute)
-        wrapper.addView(head)
+        if (isLandscape) {
+            wrapper.addView(head, LinearLayout.LayoutParams(context.dp(96f), LinearLayout.LayoutParams.WRAP_CONTENT))
+        } else {
+            head.addView(horizontalSpace())
+            head.addView(mute)
+            wrapper.addView(head)
+        }
 
         val seek = SeekBar(context).apply {
             max = 100
             this.progress = progress
-            progressTintList = ColorStateList.valueOf(Palette.ACCENT)
-            progressBackgroundTintList = ColorStateList.valueOf(Palette.SURFACE_SOFT)
-            thumbTintList = ColorStateList.valueOf(Palette.ACCENT)
-            setPadding(0, context.dp(2f), 0, 0)
+            progressDrawable = stageTrackDrawable()
+            progressTintList = null
+            progressBackgroundTintList = null
+            thumb = stageThumbDrawable()
+            thumbTintList = null
+            splitTrack = false
+            minimumHeight = context.dp(if (isLandscape) 46f else 56f)
+            setPadding(context.dp(4f), 0, context.dp(4f), 0)
         }
         seek.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
             override fun onProgressChanged(seekBar: SeekBar?, value: Int, fromUser: Boolean) {
@@ -473,8 +637,52 @@ class LiveScreen(context: Context, private val db: LocalDb) : LinearLayout(conte
             override fun onStartTrackingTouch(seekBar: SeekBar?) = Unit
             override fun onStopTrackingTouch(seekBar: SeekBar?) = Unit
         })
-        wrapper.addView(seek)
+        wrapper.addView(
+            seek,
+            if (isLandscape) {
+                LinearLayout.LayoutParams(0, context.dp(46f), 1f)
+            } else {
+                LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, context.dp(56f))
+            }
+        )
+        if (isLandscape) {
+            wrapper.addView(
+                mute,
+                LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, context.dp(if (isLandscape) 46f else 48f)).apply {
+                    marginStart = context.dp(8f)
+                }
+            )
+        }
         return Triple(seek, mute, wrapper)
+    }
+
+    private fun stageTrackDrawable(): LayerDrawable {
+        val height = context.dp(12f)
+        val radius = height / 2f
+        val background = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            setColor(Palette.SURFACE_SOFT)
+            cornerRadius = radius
+        }
+        val progress = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            setColor(Palette.ACCENT)
+            cornerRadius = radius
+        }
+        val clip = ClipDrawable(progress, Gravity.LEFT, ClipDrawable.HORIZONTAL)
+        return LayerDrawable(arrayOf(background, clip)).apply {
+            setLayerHeight(0, height)
+            setLayerHeight(1, height)
+            setLayerGravity(0, Gravity.CENTER_VERTICAL)
+            setLayerGravity(1, Gravity.CENTER_VERTICAL)
+        }
+    }
+
+    private fun stageThumbDrawable(): GradientDrawable = GradientDrawable().apply {
+        shape = GradientDrawable.OVAL
+        setColor(Palette.TEXT)
+        setStroke(context.dp(2f), Palette.ACCENT)
+        setSize(context.dp(32f), context.dp(32f))
     }
 
     private fun buildOptionsCard(): LinearLayout {
@@ -537,25 +745,29 @@ class LiveScreen(context: Context, private val db: LocalDb) : LinearLayout(conte
     }
 
     private fun buildTransport() {
+        val sideSize = if (isLandscape) 64 else 60
+        val playSize = if (isLandscape) 80 else 76
         val bar = LinearLayout(context).apply {
             orientation = HORIZONTAL
             gravity = Gravity.CENTER
-            setPadding(context.dp(8f), context.dp(if (isLandscape) 4f else 8f), context.dp(8f), context.dp(if (isLandscape) 4f else 8f))
-            background = context.rounded(Palette.SURFACE_RAISED, 24f, Palette.BORDER, 1f)
+            val v = if (isLandscape) 8 else 12
+            setPadding(context.dp(14f), context.dp(v.toFloat()), context.dp(14f), context.dp(v.toFloat()))
+            background = context.rounded(Palette.SURFACE_RAISED, 28f, Palette.BORDER, 1f)
         }
-        val previous = transportButton("◀◀", 20f, if (isLandscape) 44 else 52) { moveSong(-1) }
-        val next = transportButton("▶▶", 20f, if (isLandscape) 44 else 52) { moveSong(1) }
-        val stop = transportButton("■", 22f, if (isLandscape) 42 else 50) { service?.stop() }
-        playButton = label("▶", if (isLandscape) 22f else 26f, Palette.BG, bold = true).apply {
+        val previous = transportButton("◀◀", 24f, sideSize, "Música anterior") { moveSong(-1) }
+        val next = transportButton("▶▶", 24f, sideSize, "Próxima música") { moveSong(1) }
+        val stop = transportButton("■", 26f, sideSize, "Parar") { service?.stop() }
+        playButton = label("▶", if (isLandscape) 30f else 28f, Palette.BG, bold = true).apply {
             gravity = Gravity.CENTER
             background = context.rounded(Palette.ACCENT, 50f)
+            contentDescription = "Reproduzir ou pausar"
             clickable(this) { togglePlay() }
         }
         bar.addView(previous)
         bar.addView(horizontalSpace())
         bar.addView(playButton, LinearLayout.LayoutParams(
-            context.dp(if (isLandscape) 52f else 64f),
-            context.dp(if (isLandscape) 52f else 64f)
+            context.dp(playSize.toFloat()),
+            context.dp(playSize.toFloat())
         ).apply {
             marginStart = context.dp(8f)
             marginEnd = context.dp(8f)
@@ -565,14 +777,23 @@ class LiveScreen(context: Context, private val db: LocalDb) : LinearLayout(conte
         bar.addView(horizontalSpace())
         bar.addView(next)
         addView(bar, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
-            topMargin = context.dp(6f)
-            bottomMargin = context.dp(8f)
+            topMargin = context.dp(if (isLandscape) 6f else 8f)
+            bottomMargin = context.dp(if (isLandscape) 6f else 10f)
         })
     }
 
-    private fun transportButton(textValue: String, size: Float, sizeDp: Int, action: () -> Unit): TextView =
+    private fun transportButton(
+        textValue: String,
+        size: Float,
+        sizeDp: Int,
+        description: String,
+        action: () -> Unit
+    ): TextView =
         label(textValue, size, Palette.TEXT, bold = true).apply {
             gravity = Gravity.CENTER
+            minimumWidth = context.dp(sizeDp.toFloat())
+            minimumHeight = context.dp(sizeDp.toFloat())
+            contentDescription = description
             background = context.rounded(Palette.SURFACE_SOFT, 50f)
             clickable(this) { action() }
             layoutParams = LinearLayout.LayoutParams(context.dp(sizeDp.toFloat()), context.dp(sizeDp.toFloat()))
@@ -593,7 +814,6 @@ class LiveScreen(context: Context, private val db: LocalDb) : LinearLayout(conte
             if (fresh != null) {
                 selectedSong = fresh
                 sections = db.sections(fresh.id)
-                chords = db.chords(fresh.id)
                 renderSongDetails()
             }
         }
@@ -611,17 +831,16 @@ class LiveScreen(context: Context, private val db: LocalDb) : LinearLayout(conte
     private fun applySong(song: Song, loadService: Boolean, autoplay: Boolean = false) {
         selectedSong = song
         sections = db.sections(song.id)
-        chords = db.chords(song.id)
-        transposeSteps = 0
+        pendingSeekTargetMs = null
         bpm = song.bpm.coerceIn(20, 300)
         activeSectionId = null
-        chordIndex = -1
+        selectedSectionId = null
         lastDuration = 0L
         renderSongDetails()
         if (loadService) {
-            service?.setTransposeSteps(0)
             service?.loadSession(song, sections)
             if (autoplay) service?.play()
+            syncControlsFromService()
         }
         updateSetlistHeader()
     }
@@ -640,11 +859,10 @@ class LiveScreen(context: Context, private val db: LocalDb) : LinearLayout(conte
         elapsed.text = "0:00"
         bpmValue.text = bpm.toString()
 
-        val firstSection = sections.firstOrNull()
-        activeSectionId = null
+        val firstSection = sections.sortedBy { it.startMs }.firstOrNull()
+        selectedSectionId = null
+        activeSectionId = firstSection?.id
         updateStage(firstSection, 0L)
-        chordIndex = -1
-        updateChords(0L)
         renderPlayState(service?.isPlaying() == true)
     }
 
@@ -652,78 +870,202 @@ class LiveScreen(context: Context, private val db: LocalDb) : LinearLayout(conte
         val song = selectedSong ?: return
         songSubtitle.text = buildString {
             if (song.artist.isNotBlank()) append(song.artist).append("  •  ")
-            append("Tom ").append(displayedKey())
+            append("Tom ").append(songKey())
             append("  •  ").append(bpm).append(" BPM")
         }
     }
 
     private fun updateStage(active: Section?, position: Long) {
-        val color = if (active != null) context.sectionColor(active.name) else Palette.SECTION_DEFAULT
-        sectionCard.background = context.rounded(color, 24f, 0x33FFFFFF, 1f)
-        sectionName.text = active?.name ?: "Sem seções"
-        sectionInfo.text = if (active == null) {
-            "Adicione marcadores na aba Marcadores"
+        activeSectionId = active?.id
+        val ordered = sections.sortedBy { it.startMs }
+        val index = if (active == null) -1 else ordered.indexOfFirst { it.id == active.id }
+        sectionsInfo.text = if (active == null) {
+            "Sem seções"
         } else {
-            val index = sections.indexOfFirst { it.id == active.id } + 1
-            "${index} de ${sections.size}  •  ${formatMs(active.startMs)}"
+            "${index + 1} de ${ordered.size}  •  ${formatMs(active.startMs)}"
         }
-        nextSections.removeAllViews()
-        val index = if (active == null) -1 else sections.indexOfFirst { it.id == active.id }
-        sections.drop(index + 1).take(6).forEach { section ->
-            nextSections.addView(sectionChip(section))
-            nextSections.addView(spaceView(8f))
+        renderSections()
+        scrollToActiveSection()
+    }
+
+    private fun renderSections() {
+        sectionsList.removeAllViews()
+        sectionViews.clear()
+        val ordered = sections.sortedBy { it.startMs }
+        if (ordered.isEmpty()) {
+            sectionsList.addView(label("Adicione marcadores na aba Marcadores", 14f, Palette.MUTED).apply {
+                setPadding(context.dp(4f), context.dp(16f), context.dp(4f), context.dp(8f))
+            })
+            return
         }
-        if (sections.isEmpty() || index == sections.lastIndex) {
-            nextSections.addView(label("Fim do repertório", 12f, Palette.MUTED))
+        val activeIndex = ordered.indexOfFirst { it.id == activeSectionId }
+        ordered.forEachIndexed { index, section ->
+            val isActive = index == activeIndex
+            val isPast = activeIndex >= 0 && index < activeIndex
+            val card = buildSectionCard(section, index, ordered.size, isActive, isPast)
+            sectionViews[section.id] = card
+            sectionsList.addView(
+                card,
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = context.dp(if (isLandscape) 8f else 10f) }
+            )
         }
     }
 
-    private fun sectionChip(section: Section): TextView =
-        label(section.name, 12f, Palette.TEXT, bold = true).apply {
-            val color = context.sectionColor(section.name)
-            setPadding(context.dp(13f), context.dp(8f), context.dp(13f), context.dp(8f))
-            background = context.rounded(color, 12f, 0x44FFFFFF, 1f)
-        }
-
-    private fun updateChords(position: Long) {
-        if (chords.isEmpty()) {
-            currentChord.text = "—"
-            keyPill.text = "Tom ${displayedKey()}"
-            nextChords.removeAllViews()
-            nextChords.addView(label("Sem cifras cadastradas", 12f, Palette.MUTED))
-            return
-        }
-        val seconds = position / 1000.0
-        val index = chords.indexOfLast { it.startSeconds <= seconds }
-        val active = chords.getOrNull(index)
-        val shift = baseTranspose() + transposeSteps
-        currentChord.text = active?.let { Transpose.chord(it.noteFmt.ifBlank { it.note }, shift) } ?: "—"
-        keyPill.text = "Tom ${displayedKey()}"
-        transposePill.text = if (transposeSteps >= 0) "+$transposeSteps" else transposeSteps.toString()
-
-        nextChords.removeAllViews()
-        chords.drop(index + 1).take(5).forEach { chord ->
-            nextChords.addView(
-                label(Transpose.chord(chord.noteFmt.ifBlank { chord.note }, shift), 14f, Palette.ACCENT, bold = true).apply {
-                    setPadding(context.dp(14f), context.dp(8f), context.dp(14f), context.dp(8f))
-                    background = context.rounded(Palette.SURFACE_SOFT, 50f)
-                }
+    private fun buildSectionCard(
+        section: Section,
+        index: Int,
+        total: Int,
+        isActive: Boolean,
+        isPast: Boolean
+    ): View {
+        val color = context.sectionColor(section.name)
+        val activePad = if (isLandscape) 11f else 14f
+        val idlePad = if (isLandscape) 8f else 10f
+        val activeHeight = if (isLandscape) 98f else 118f
+        val pastHeight = if (isLandscape) 56f else 68f
+        val futureHeight = if (isLandscape) 64f else 76f
+        val card = DoubleTapCardView(context).apply {
+            orientation = VERTICAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(
+                context.dp(16f),
+                context.dp(if (isActive) activePad else idlePad),
+                context.dp(16f),
+                context.dp(if (isActive) activePad else idlePad)
             )
-            nextChords.addView(spaceView(6f))
+            minimumHeight = context.dp(
+                if (isActive) activeHeight else if (isPast) pastHeight else futureHeight
+            )
+            isClickable = true
+            isFocusable = true
+            onDoubleTapAction = { seekToSection(section) }
+            setOnClickListener { selectSection(section) }
+            contentDescription = "${section.name}, início ${formatMs(section.startMs)}"
+            refreshCardBackground(this, section, isActive, isPast)
+            alpha = if (isPast && !isActive) 0.62f else 1f
         }
-        if (index < 0 && chords.isNotEmpty()) {
-            val upcoming = chords.take(5)
-            if (nextChords.childCount == 0) {
-                upcoming.forEach { chord ->
-                    nextChords.addView(
-                        label(Transpose.chord(chord.noteFmt.ifBlank { chord.note }, shift), 14f, Palette.ACCENT, bold = true).apply {
-                            setPadding(context.dp(14f), context.dp(8f), context.dp(14f), context.dp(8f))
-                            background = context.rounded(Palette.SURFACE_SOFT, 50f)
-                        }
-                    )
-                    nextChords.addView(spaceView(6f))
-                }
-            }
+
+        val topRow = LinearLayout(context).apply {
+            orientation = HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val dot = View(context).apply { background = context.rounded(color, 50f) }
+        topRow.addView(
+            dot,
+            LinearLayout.LayoutParams(
+                context.dp(if (isActive) (if (isLandscape) 14f else 16f) else (if (isLandscape) 10f else 11f)),
+                context.dp(if (isActive) (if (isLandscape) 14f else 16f) else (if (isLandscape) 10f else 11f))
+            ).apply { marginEnd = context.dp(if (isActive) 12f else 10f) }
+        )
+        val activeNameSize = if (isLandscape) 25f else 28f
+        val pastNameSize = if (isLandscape) 14f else 15f
+        val futureNameSize = if (isLandscape) 17f else 18f
+        val name = label(
+            section.name,
+            if (isActive) activeNameSize else if (isPast) pastNameSize else futureNameSize,
+            if (isActive) Palette.TEXT else Palette.TEXT_DIM,
+            bold = true
+        ).apply {
+            maxLines = if (isActive) 2 else 1
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        topRow.addView(name, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+            marginEnd = context.dp(10f)
+        })
+        topRow.addView(
+            label(
+                formatMs(section.startMs),
+                if (isActive) (if (isLandscape) 17f else 19f) else 14f,
+                if (isActive) Palette.TEXT else Palette.TEXT_DIM,
+                bold = true
+            )
+        )
+        card.addView(
+            topRow,
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+        )
+
+        val meta = LinearLayout(context).apply {
+            orientation = HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(
+                context.dp(if (isActive) 28f else 21f),
+                context.dp(if (isActive) (if (isLandscape) 4f else 6f) else 3f),
+                0,
+                0
+            )
+        }
+        meta.addView(label(
+            "${index + 1} de $total",
+            if (isActive) (if (isLandscape) 12f else 13f) else 11f,
+            if (isActive) Palette.TEXT else Palette.MUTED
+        ))
+        if (isActive) {
+            meta.addView(spaceView(10f))
+            meta.addView(context.pill("AGORA", Palette.GOLD, Palette.BG).apply {
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                setPadding(context.dp(10f), context.dp(4f), context.dp(10f), context.dp(4f))
+            })
+        }
+        card.addView(meta)
+        return card
+    }
+
+    private fun refreshCardBackground(
+        view: View,
+        section: Section,
+        isActive: Boolean,
+        isPast: Boolean
+    ) {
+        val color = context.sectionColor(section.name)
+        val isSelected = !isActive && section.id == selectedSectionId
+        view.background = when {
+            isActive -> context.rounded(color, 22f, 0xCCFFFFFF.toInt(), 2f)
+            isSelected -> context.rounded(Palette.SURFACE_RAISED, 20f, Palette.GOLD, 2f)
+            isPast -> context.rounded(Palette.SURFACE, 20f, Palette.BORDER, 1f)
+            else -> context.rounded(Palette.SURFACE, 20f, color, 1f)
+        }
+    }
+
+    private fun refreshSectionStyles() {
+        val ordered = sections.sortedBy { it.startMs }
+        val activeIndex = ordered.indexOfFirst { it.id == activeSectionId }
+        ordered.forEachIndexed { index, section ->
+            val view = sectionViews[section.id] ?: return@forEachIndexed
+            val isActive = index == activeIndex
+            val isPast = activeIndex >= 0 && index < activeIndex
+            refreshCardBackground(view, section, isActive, isPast)
+            view.alpha = if (isPast && !isActive) 0.62f else 1f
+        }
+    }
+
+    private fun selectSection(section: Section) {
+        selectedSectionId = if (selectedSectionId == section.id) null else section.id
+        lastSectionTouchAt = SystemClock.uptimeMillis()
+        refreshSectionStyles()
+    }
+
+    private fun seekToSection(section: Section) {
+        selectedSectionId = section.id
+        lastSectionTouchAt = SystemClock.uptimeMillis()
+        pendingSeekTargetMs = section.startMs
+        pendingSeekStartedAt = SystemClock.uptimeMillis()
+        service?.seekTo(section.startMs)
+        elapsed.text = formatMs(section.startMs)
+        timeline.updatePosition(section.startMs)
+        activeSectionId = section.id
+        updateStage(section, section.startMs)
+    }
+
+    private fun scrollToActiveSection() {
+        val scroll = sectionScroll ?: return
+        if (SystemClock.uptimeMillis() - lastSectionTouchAt < 2_500L) return
+        val target = activeSectionId?.let { sectionViews[it] } ?: return
+        scroll.post {
+            scroll.smoothScrollTo(0, (target.top - context.dp(6f)).coerceAtLeast(0))
         }
     }
 
@@ -740,20 +1082,20 @@ class LiveScreen(context: Context, private val db: LocalDb) : LinearLayout(conte
         timeline.updatePosition(position)
         elapsed.text = formatMs(position)
 
-        val active = sections.lastOrNull { it.startMs <= position }
-            ?: sections.firstOrNull()
-        if (active?.id != activeSectionId) {
-            activeSectionId = active?.id
-            updateStage(active, position)
+        val now = SystemClock.uptimeMillis()
+        val pendingTarget = pendingSeekTargetMs
+        val seekSettling = pendingTarget != null && now - pendingSeekStartedAt < 800L
+        val active = if (seekSettling) {
+            sections.lastOrNull { it.startMs <= (pendingTarget ?: 0L) }
+                ?: sections.firstOrNull()
+        } else {
+            pendingSeekTargetMs = null
+            sections.lastOrNull { it.startMs <= position }
+                ?: sections.firstOrNull()
         }
-
-        if (chords.isNotEmpty()) {
-            val seconds = position / 1000.0
-            val index = chords.indexOfLast { it.startSeconds <= seconds }
-            if (index != chordIndex) {
-                chordIndex = index
-                updateChords(position)
-            }
+        if (active?.id != activeSectionId) {
+            selectedSectionId = null
+            updateStage(active, position)
         }
 
         val playing = live.isPlaying()
@@ -782,17 +1124,6 @@ class LiveScreen(context: Context, private val db: LocalDb) : LinearLayout(conte
         applySong(songs[target], loadService = true, autoplay = service?.isPlaying() == true)
     }
 
-    private fun changeTranspose(delta: Int) {
-        transposeSteps = (transposeSteps + delta).coerceIn(-12, 12)
-        service?.setTransposeSteps(transposeSteps)
-        service?.setPadKey(displayedKey())
-        chordIndex = -2
-        updateChords(service?.position() ?: 0L)
-        keyPill.text = "Tom ${displayedKey()}"
-        transposePill.text = if (transposeSteps >= 0) "+$transposeSteps" else transposeSteps.toString()
-        renderSongMeta()
-    }
-
     private fun changeBpm(delta: Int) {
         bpm = (bpm + delta).coerceIn(20, 300)
         bpmValue.text = bpm.toString()
@@ -800,16 +1131,15 @@ class LiveScreen(context: Context, private val db: LocalDb) : LinearLayout(conte
         renderSongMeta()
     }
 
-    private fun baseTranspose(): Int {
-        val song = selectedSong ?: return 0
-        return Transpose.keyDelta(song.originalKey, song.musicalKey)
+    private fun changePadTone(delta: Int) {
+        val live = service ?: return
+        val next = live.shiftPadTone(delta)
+        if (::padKeyValue.isInitialized) padKeyValue.text = "Tom: $next"
     }
 
-    private fun displayedKey(): String {
+    private fun songKey(): String {
         val song = selectedSong ?: return "—"
-        val base = song.musicalKey.ifBlank { song.originalKey }
-        if (base.isBlank()) return "—"
-        return Transpose.shiftKey(base, transposeSteps)
+        return song.musicalKey.ifBlank { song.originalKey }.ifBlank { "—" }
     }
 
     private fun syncControlsFromService() {
@@ -821,13 +1151,6 @@ class LiveScreen(context: Context, private val db: LocalDb) : LinearLayout(conte
         loopEnabled = live.loopIsEnabled()
         countInEnabled = live.countInIsEnabled()
         bpm = live.bpmValue()
-        transposeSteps = live.transposeValue()
-        if (::keyPill.isInitialized) {
-            keyPill.text = "Tom ${displayedKey()}"
-            transposePill.text = if (transposeSteps >= 0) "+$transposeSteps" else transposeSteps.toString()
-            chordIndex = -2
-            updateChords(live.position())
-        }
         renderSongMeta()
         if (::musicSeek.isInitialized) {
             musicSeek.progress = (live.musicVolumeValue() * 100).toInt()
@@ -836,6 +1159,7 @@ class LiveScreen(context: Context, private val db: LocalDb) : LinearLayout(conte
             renderMute(musicMute, musicMuted)
             renderMute(clickMute, clickMuted)
             renderMute(padMute, padMuted)
+            if (::padKeyValue.isInitialized) padKeyValue.text = "Tom: ${live.padKeyValue()}"
             renderBeatDot()
             if (::bpmValue.isInitialized) bpmValue.text = bpm.toString()
             if (::loopSwitch.isInitialized) loopSwitch.isChecked = loopEnabled
@@ -989,7 +1313,7 @@ class LiveScreen(context: Context, private val db: LocalDb) : LinearLayout(conte
         dialog.show()
     }
 
-    private fun addBlock(view: View, topMargin: Float, column: LinearLayout = leftColumn) {
+    private fun addBlock(view: View, topMargin: Float, column: LinearLayout = rightContent) {
         column.addView(view, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
             this.topMargin = context.dp(topMargin)
         })
@@ -1036,3 +1360,76 @@ class LiveScreen(context: Context, private val db: LocalDb) : LinearLayout(conte
 }
 
 
+private class DoubleTapCardView(context: Context) : LinearLayout(context) {
+    var onDoubleTapAction: (() -> Unit)? = null
+
+    private val singleTapAction = Runnable { performClick() }
+    private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop
+    private val doubleTapSlop = ViewConfiguration.get(context).scaledDoubleTapSlop
+    private var downX = 0f
+    private var downY = 0f
+    private var lastTapX = 0f
+    private var lastTapY = 0f
+    private var lastTapAt = 0L
+    private var moved = false
+    private var doubleTapCandidate = false
+
+    override fun onTouchEvent(event: MotionEvent): Boolean {
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                downX = event.x
+                downY = event.y
+                moved = false
+                val now = SystemClock.uptimeMillis()
+                doubleTapCandidate = now - lastTapAt in 1L..800L &&
+                    Math.abs(event.x - lastTapX) <= doubleTapSlop &&
+                    Math.abs(event.y - lastTapY) <= doubleTapSlop
+                if (doubleTapCandidate) removeCallbacks(singleTapAction)
+                return true
+            }
+
+            MotionEvent.ACTION_MOVE -> {
+                if (!moved && (Math.abs(event.x - downX) > touchSlop || Math.abs(event.y - downY) > touchSlop)) {
+                    moved = true
+                    doubleTapCandidate = false
+                    removeCallbacks(singleTapAction)
+                }
+                return true
+            }
+
+            MotionEvent.ACTION_UP -> {
+                if (moved) {
+                    removeCallbacks(singleTapAction)
+                    doubleTapCandidate = false
+                    return true
+                }
+                removeCallbacks(singleTapAction)
+                if (doubleTapCandidate) {
+                    doubleTapCandidate = false
+                    lastTapAt = 0L
+                    performHapticFeedback(HapticFeedbackConstants.CONFIRM)
+                    post { onDoubleTapAction?.invoke() }
+                } else {
+                    lastTapAt = SystemClock.uptimeMillis()
+                    lastTapX = event.x
+                    lastTapY = event.y
+                    postDelayed(singleTapAction, 300L)
+                }
+                return true
+            }
+
+            MotionEvent.ACTION_CANCEL -> {
+                removeCallbacks(singleTapAction)
+                doubleTapCandidate = false
+                lastTapAt = 0L
+                return true
+            }
+        }
+        return super.onTouchEvent(event)
+    }
+
+    override fun onDetachedFromWindow() {
+        removeCallbacks(singleTapAction)
+        super.onDetachedFromWindow()
+    }
+}

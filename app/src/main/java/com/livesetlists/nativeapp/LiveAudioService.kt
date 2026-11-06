@@ -39,6 +39,7 @@ class LiveAudioService : Service() {
     private var sections: List<Section> = emptyList()
     private var bpm = 120
     private var transposeSteps = 0
+    private var currentPadKey = "C"
 
     private var musicVolume = 1f
     private var clickVolume = 1f
@@ -93,6 +94,8 @@ class LiveAudioService : Service() {
     fun bpmValue(): Int = bpm
 
     fun transposeValue(): Int = transposeSteps
+
+    fun padKeyValue(): String = currentPadKey
 
     fun clickIsMuted(): Boolean = clickMuted
 
@@ -241,11 +244,20 @@ class LiveAudioService : Service() {
     }
 
     fun setPadKey(key: String) {
+        val normalized = normalizePadKey(key)
+        if (normalized == currentPadKey && pad != null) return
         val wasPlaying = runCatching { pad?.isPlaying == true }.getOrDefault(false)
         runCatching { pad?.release() }
         pad = null
-        loadPad(key)
+        loadPad(normalized)
         if (wasPlaying) startPad()
+    }
+
+    fun shiftPadTone(delta: Int): String {
+        val index = chromaticKeys.indexOf(currentPadKey).let { if (it >= 0) it else 0 }
+        val next = chromaticKeys[((index + delta) % chromaticKeys.size + chromaticKeys.size) % chromaticKeys.size]
+        setPadKey(next)
+        return currentPadKey
     }
 
     private fun startMusic() {
@@ -382,8 +394,9 @@ class LiveAudioService : Service() {
     }
 
     private fun loadPad(key: String) {
+        currentPadKey = normalizePadKey(key)
         padMissing = false
-        val name = padNames[key] ?: "c"
+        val name = padNames[currentPadKey] ?: "c"
         val file = copyAsset("Pads/$name.m4a")
         if (file == null) {
             padMissing = true
@@ -530,12 +543,37 @@ class LiveAudioService : Service() {
         private const val CHANNEL_ID = "live-playback"
         private const val NOTIFICATION_ID = 8120
 
-        private val padNames = mapOf(
-            "C" to "c", "C#" to "csus", "Db" to "csus",
-            "D" to "d", "D#" to "dsus", "Eb" to "dsus",
-            "E" to "e", "F" to "f", "F#" to "fsus", "Gb" to "fsus",
-            "G" to "g", "G#" to "gsus", "Ab" to "gsus",
-            "A" to "a", "A#" to "asus", "Bb" to "asus", "B" to "b"
+        private val chromaticKeys = listOf(
+            "C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B"
         )
+
+        private val padNames = mapOf(
+            "C" to "c", "C#" to "csus", "D" to "d", "Eb" to "dsus",
+            "E" to "e", "F" to "f", "F#" to "fsus", "G" to "g",
+            "Ab" to "gsus", "A" to "a", "Bb" to "asus", "B" to "b"
+        )
+
+        private val padAliases = mapOf(
+            "Db" to "C#", "D#" to "Eb", "Gb" to "F#", "G#" to "Ab",
+            "A#" to "Bb", "Cb" to "B", "Fb" to "E", "E#" to "F", "B#" to "C"
+        )
+
+        private fun normalizePadKey(raw: String): String {
+            var token = raw.trim().replace('♯', '#').replace('♭', 'b')
+            if (token.isEmpty()) return "C"
+            token = token.split(Regex("\\s+")).firstOrNull().orEmpty()
+            token = token.replace(Regex("(?i)(major|minor|maj|min)"), "").trim()
+            if (token.length > 1 && (token.last() == 'm' || token.last() == 'M')) {
+                token = token.dropLast(1)
+            }
+            if (token.isEmpty()) return "C"
+            val root = if (token.length > 1 && (token[1] == '#' || token[1] == 'b' || token[1] == 'B')) {
+                token.substring(0, 2)
+            } else {
+                token.substring(0, 1)
+            }
+            val canonical = root[0].uppercaseChar() + root.substring(1)
+            return padAliases[canonical] ?: if (canonical in chromaticKeys) canonical else "C"
+        }
     }
 }

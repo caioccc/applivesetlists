@@ -55,7 +55,10 @@ class MainActivity : AppCompatActivity() {
     private val tabs = mutableMapOf<String, LinearLayout>()
     private lateinit var contentHost: FrameLayout
     private lateinit var navigation: BottomNavigationView
+    private lateinit var padsNavigationButton: LinearLayout
+    private lateinit var padsNavigationLabel: TextView
     private var liveScreen: LiveScreen? = null
+    private var padsLoopsScreen: PadsLoopsScreen? = null
     private var markerEditor: MarkerEditorView? = null
     private var syncingNavigation = false
     private var currentTab = "Buscar"
@@ -129,7 +132,34 @@ class MainActivity : AppCompatActivity() {
             isSaveEnabled = false
             isSaveFromParentEnabled = false
         }
-        root.addView(navigation, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+        val bottomBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setBackgroundColor(Palette.SURFACE)
+        }
+        bottomBar.addView(navigation, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 5f))
+        padsNavigationButton = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            setPadding(dp(4f), dp(5f), dp(4f), dp(5f))
+            isClickable = true
+            setOnClickListener {
+                padsLoopsScreen?.showOneShotSelection { selectTab("Pads & Loops") }
+            }
+        }
+        padsNavigationButton.addView(android.widget.ImageView(this).apply {
+            setImageResource(android.R.drawable.ic_media_ff)
+            imageTintList = ColorStateList.valueOf(Palette.MUTED)
+            layoutParams = LinearLayout.LayoutParams(dp(26f), dp(26f))
+        })
+        padsNavigationLabel = TextView(this).apply {
+            text = "Pads & Loops"
+            gravity = Gravity.CENTER
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            setTextColor(Palette.MUTED)
+        }
+        padsNavigationButton.addView(padsNavigationLabel)
+        bottomBar.addView(padsNavigationButton, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f))
+        root.addView(bottomBar, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
 
         setContentView(root)
         ViewCompat.setOnApplyWindowInsetsListener(root) { view, insets ->
@@ -138,7 +168,7 @@ class MainActivity : AppCompatActivity() {
             insets
         }
 
-        val names = listOf("Buscar", "Biblioteca", "Marcadores", "Setlists", "Ao Vivo")
+        val names = listOf("Buscar", "Biblioteca", "Marcadores", "Setlists", "Ao Vivo", "Pads & Loops")
         names.forEach { name ->
             val panel = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
@@ -157,6 +187,11 @@ class MainActivity : AppCompatActivity() {
         val screen = LiveScreen(this, db)
         liveScreen = screen
         livePanel.addView(screen, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.MATCH_PARENT))
+        val padsPanel = tabs.getValue("Pads & Loops")
+        padsPanel.setPadding(0, 0, 0, 0)
+        val padsScreen = PadsLoopsScreen(this)
+        padsLoopsScreen = padsScreen
+        padsPanel.addView(padsScreen, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.MATCH_PARENT))
 
         navigation.setOnItemSelectedListener { item ->
             val name = when (item.itemId) {
@@ -164,6 +199,7 @@ class MainActivity : AppCompatActivity() {
                 R.id.nav_library -> "Biblioteca"
                 R.id.nav_markers -> "Marcadores"
                 R.id.nav_setlists -> "Setlists"
+                R.id.nav_pads_loops -> "Pads & Loops"
                 else -> "Ao Vivo"
             }
             if (!syncingNavigation) selectTab(name)
@@ -182,18 +218,22 @@ class MainActivity : AppCompatActivity() {
             "Setlists" -> buildSetlists(tabs.getValue(name))
             "Ao Vivo" -> liveScreen?.refresh()
         }
-        val id = when (name) {
-            "Buscar" -> R.id.nav_search
-            "Biblioteca" -> R.id.nav_library
-            "Marcadores" -> R.id.nav_markers
-            "Setlists" -> R.id.nav_setlists
-            else -> R.id.nav_live
+        if (name != "Pads & Loops") {
+            val id = when (name) {
+                "Buscar" -> R.id.nav_search
+                "Biblioteca" -> R.id.nav_library
+                "Marcadores" -> R.id.nav_markers
+                "Setlists" -> R.id.nav_setlists
+                else -> R.id.nav_live
+            }
+            if (navigation.selectedItemId != id) {
+                syncingNavigation = true
+                navigation.selectedItemId = id
+                syncingNavigation = false
+            }
         }
-        if (navigation.selectedItemId != id) {
-            syncingNavigation = true
-            navigation.selectedItemId = id
-            syncingNavigation = false
-        }
+        padsNavigationButton.isSelected = name == "Pads & Loops"
+        padsNavigationLabel.setTextColor(if (name == "Pads & Loops") Palette.ACCENT else Palette.MUTED)
     }
 
     private fun buildSearch(panel: LinearLayout) {
@@ -897,6 +937,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         markerEditor?.stopPlayback()
+        padsLoopsScreen?.release()
         executor.shutdownNow()
         db.close()
         super.onDestroy()

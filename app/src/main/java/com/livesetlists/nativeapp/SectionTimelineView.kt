@@ -21,6 +21,7 @@ class SectionTimelineView @JvmOverloads constructor(
         color = Palette.TEXT
     }
     private val trackRect = RectF()
+    private val thumbRect = RectF()
     private var durationMs = 0L
     private var positionMs = 0L
     private var markers: List<Section> = emptyList()
@@ -30,6 +31,19 @@ class SectionTimelineView @JvmOverloads constructor(
 
     var onSeek: ((Long) -> Unit)? = null
     var onMarkerMoved: ((Section, Long) -> Unit)? = null
+
+    var emphasized: Boolean = false
+        set(value) {
+            field = value
+            minimumHeight = context.dp(if (value) 72f else 34f)
+            invalidate()
+        }
+
+    private val paddingDp: Float
+        get() = if (emphasized) 16f else 8f
+
+    private val trackHeightDp: Float
+        get() = if (emphasized) 16f else 7f
 
     init {
         isClickable = true
@@ -50,16 +64,17 @@ class SectionTimelineView @JvmOverloads constructor(
 
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
         val width = MeasureSpec.getSize(widthMeasureSpec)
-        setMeasuredDimension(width, resolveSize(context.dp(34f), heightMeasureSpec))
+        val minHeight = context.dp(if (emphasized) 72f else 34f)
+        setMeasuredDimension(width, resolveSize(minHeight, heightMeasureSpec))
     }
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
-        val padding = context.dp(8f).toFloat()
+        val padding = context.dp(paddingDp).toFloat()
         val left = padding
         val right = width - padding
         val centerY = height / 2f
-        val trackHeight = context.dp(7f).toFloat()
+        val trackHeight = context.dp(trackHeightDp).toFloat()
         trackRect.set(left, centerY - trackHeight / 2f, right, centerY + trackHeight / 2f)
         canvas.drawRoundRect(trackRect, trackHeight, trackHeight, trackPaint)
 
@@ -75,12 +90,19 @@ class SectionTimelineView @JvmOverloads constructor(
         }
 
         val activeStart = markers.lastOrNull { it.startMs <= positionMs }?.startMs
+        markerStroke.strokeWidth = context.dp(if (emphasized) 2f else 1.5f).toFloat()
         markers.forEach { section ->
             val markerFraction = (section.startMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
             val x = left + (right - left) * markerFraction
             val isDragging = section.id == activeMarker?.id
             val isActive = section.startMs == activeStart || isDragging
-            val radius = context.dp(if (isActive) 8f else 5f).toFloat()
+            val radius = context.dp(
+                if (emphasized) {
+                    if (isActive) 14f else 9f
+                } else {
+                    if (isActive) 8f else 5f
+                }
+            ).toFloat()
             markerPaint.color = context.sectionColor(section.name)
             markerStroke.color = if (isDragging) Palette.GOLD else Palette.TEXT
             canvas.drawCircle(x, centerY, radius, markerPaint)
@@ -88,8 +110,24 @@ class SectionTimelineView @JvmOverloads constructor(
         }
 
         val thumbX = left + (right - left) * fraction
-        markerPaint.color = Palette.TEXT
-        canvas.drawCircle(thumbX, centerY, context.dp(4f).toFloat(), markerPaint)
+        if (emphasized) {
+            val halfWidth = context.dp(14f).toFloat()
+            val halfHeight = context.dp(17f).toFloat()
+            thumbRect.set(
+                thumbX - halfWidth,
+                centerY - halfHeight,
+                thumbX + halfWidth,
+                centerY + halfHeight
+            )
+            markerPaint.color = Palette.TEXT
+            canvas.drawRoundRect(thumbRect, halfWidth, halfWidth, markerPaint)
+            markerStroke.strokeWidth = context.dp(2f).toFloat()
+            markerStroke.color = Palette.ACCENT
+            canvas.drawRoundRect(thumbRect, halfWidth, halfWidth, markerStroke)
+        } else {
+            markerPaint.color = Palette.TEXT
+            canvas.drawCircle(thumbX, centerY, context.dp(4f).toFloat(), markerPaint)
+        }
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
@@ -151,11 +189,12 @@ class SectionTimelineView @JvmOverloads constructor(
     private fun markerAt(x: Float): Section? {
         if (onMarkerMoved == null || markers.isEmpty()) return null
         val nearest = markers.minByOrNull { kotlin.math.abs(markerX(it) - x) } ?: return null
-        return nearest.takeIf { kotlin.math.abs(markerX(it) - x) <= context.dp(18f).toFloat() }
+        val tolerance = context.dp(if (emphasized) 24f else 18f).toFloat()
+        return nearest.takeIf { kotlin.math.abs(markerX(it) - x) <= tolerance }
     }
 
     private fun markerX(section: Section): Float {
-        val padding = context.dp(8f).toFloat()
+        val padding = context.dp(paddingDp).toFloat()
         val left = padding
         val right = width - padding
         if (right <= left) return left
@@ -173,7 +212,7 @@ class SectionTimelineView @JvmOverloads constructor(
     }
 
     private fun msAt(x: Float): Long {
-        val padding = context.dp(8f).toFloat()
+        val padding = context.dp(paddingDp).toFloat()
         val left = padding
         val right = width - padding
         if (right <= left) return 0L
