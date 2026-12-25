@@ -1,5 +1,6 @@
 package com.livesetlists.nativeapp
 
+import android.app.Dialog
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -30,6 +31,7 @@ import androidx.appcompat.widget.SwitchCompat
 import com.google.android.material.bottomsheet.BottomSheetDialog
 
 class LiveScreen(context: Context, private val db: LocalDb) : LinearLayout(context) {
+    private val stagePreferences = context.getSharedPreferences("stage_mix_preferences", Context.MODE_PRIVATE)
     private val handler = Handler(Looper.getMainLooper())
     private var service: LiveAudioService? = null
     private var bound = false
@@ -60,6 +62,7 @@ class LiveScreen(context: Context, private val db: LocalDb) : LinearLayout(conte
     private lateinit var leftColumn: LinearLayout
     private lateinit var rightColumn: LinearLayout
     private lateinit var rightContent: LinearLayout
+    private var padsLoopsPanel: PadsLoopsScreen? = null
     private var sectionScroll: ScrollView? = null
     private val isLandscape: Boolean
         get() = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
@@ -85,6 +88,8 @@ class LiveScreen(context: Context, private val db: LocalDb) : LinearLayout(conte
     private lateinit var clickMute: TextView
     private lateinit var padMute: TextView
     private lateinit var padKeyValue: TextView
+    private val padLayerSeeks = mutableMapOf<String, SeekBar>()
+    private val padLayerMutes = mutableMapOf<String, TextView>()
     private lateinit var beatDot: View
     private lateinit var loopSwitch: SwitchCompat
     private lateinit var countSwitch: SwitchCompat
@@ -111,6 +116,20 @@ class LiveScreen(context: Context, private val db: LocalDb) : LinearLayout(conte
             val live = (binder as? LiveAudioService.LocalBinder)?.service() ?: return
             service = live
             live.setListener(serviceListener)
+            live.setMusicVolume(stagePreferences.getInt("music_volume", 100) / 100f)
+            live.setClickVolume(stagePreferences.getInt("click_volume", 100) / 100f)
+            live.setPadVolume(stagePreferences.getInt("pad_volume", 50) / 100f)
+            listOf("shimmer", "guitar", "custom").forEach { layer ->
+                live.setPadLayerVolume(layer, stagePreferences.getInt("pad_${layer}_volume", 85) / 100f)
+                live.setPadLayerMuted(layer, stagePreferences.getBoolean("pad_${layer}_muted", false))
+            }
+            live.setMusicMuted(stagePreferences.getBoolean("music_muted", true))
+            live.setClickMuted(stagePreferences.getBoolean("click_muted", false))
+            live.setPadMuted(stagePreferences.getBoolean("pad_muted", false))
+            listOf("shimmer", "guitar", "custom").forEach { layer ->
+                live.setPadLayerVolume(layer, stagePreferences.getInt("pad_${layer}_volume", 85) / 100f)
+                live.setPadLayerMuted(layer, stagePreferences.getBoolean("pad_${layer}_muted", false))
+            }
             val serviceSong = live.song()
             if (serviceSong != null) {
                 val local = db.song(serviceSong.id) ?: serviceSong
@@ -118,6 +137,12 @@ class LiveScreen(context: Context, private val db: LocalDb) : LinearLayout(conte
             } else {
                 selectedSong?.let { live.loadSession(it, sections) }
             }
+            live.setMusicVolume(stagePreferences.getInt("music_volume", 100) / 100f)
+            live.setClickVolume(stagePreferences.getInt("click_volume", 100) / 100f)
+            live.setPadVolume(stagePreferences.getInt("pad_volume", 50) / 100f)
+            live.setMusicMuted(stagePreferences.getBoolean("music_muted", true))
+            live.setClickMuted(stagePreferences.getBoolean("click_muted", false))
+            live.setPadMuted(stagePreferences.getBoolean("pad_muted", false))
             syncControlsFromService()
         }
 
@@ -176,6 +201,7 @@ class LiveScreen(context: Context, private val db: LocalDb) : LinearLayout(conte
 
     fun stopPlayback() {
         service?.stop()
+        padsLoopsPanel?.stopAll()
     }
 
     private fun buildTop() {
@@ -307,11 +333,11 @@ class LiveScreen(context: Context, private val db: LocalDb) : LinearLayout(conte
             rightColumn = LinearLayout(context).apply { orientation = VERTICAL }
             columns.addView(
                 leftColumn,
-                LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1.15f)
+                LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1.1f)
             )
             columns.addView(
                 rightColumn,
-                LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 0.85f).apply {
+                LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 0.9f).apply {
                     marginStart = context.dp(12f)
                 }
             )
@@ -319,14 +345,14 @@ class LiveScreen(context: Context, private val db: LocalDb) : LinearLayout(conte
 
             buildSectionPanel(leftColumn, scrollable = true)
 
+            rightContent = LinearLayout(context).apply {
+                orientation = VERTICAL
+                setPadding(0, context.dp(2f), 0, context.dp(4f))
+            }
             val rightScroll = ScrollView(context).apply {
                 isFillViewport = true
                 clipToPadding = false
                 overScrollMode = View.OVER_SCROLL_NEVER
-            }
-            rightContent = LinearLayout(context).apply {
-                orientation = VERTICAL
-                setPadding(0, context.dp(2f), 0, context.dp(12f))
             }
             rightScroll.addView(rightContent)
             rightColumn.addView(
@@ -399,7 +425,9 @@ class LiveScreen(context: Context, private val db: LocalDb) : LinearLayout(conte
 
     private fun buildRightPanel(container: LinearLayout) {
         addBlock(buildMixCard(), 0f, container)
-        addBlock(buildOptionsCard(), 12f, container)
+        addBlock(buildOptionsCard(), if (isLandscape) 6f else 12f, container)
+        padsLoopsPanel = PadsLoopsScreen(context)
+        addBlock(padsLoopsPanel!!, if (isLandscape) 6f else 12f, container)
     }
 
     private fun buildTimeline() {
@@ -435,7 +463,7 @@ class LiveScreen(context: Context, private val db: LocalDb) : LinearLayout(conte
         }
         timelineCard.addView(
             timeline,
-            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, context.dp(72f)).apply {
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, context.dp(if (isLandscape) 52f else 72f)).apply {
                 topMargin = context.dp(2f)
             }
         )
@@ -447,7 +475,7 @@ class LiveScreen(context: Context, private val db: LocalDb) : LinearLayout(conte
         addView(
             timelineCard,
             LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
-                topMargin = context.dp(if (isLandscape) 4f else 6f)
+                topMargin = context.dp(if (isLandscape) 2f else 6f)
             }
         )
     }
@@ -463,24 +491,40 @@ class LiveScreen(context: Context, private val db: LocalDb) : LinearLayout(conte
             )
         }
         mix.asCard()
-        mix.addView(label("MIX DE PALCO", 11f, Palette.MUTED, bold = true).apply { letterSpacing = 0.12f })
+        val header = LinearLayout(context).apply {
+            orientation = HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        header.addView(label("MIX DE PALCO", 11f, Palette.MUTED, bold = true).apply {
+            letterSpacing = 0.12f
+        }, LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
+        header.addView(pillButton("⚙") { showStageMixSettings() })
+        mix.addView(header)
 
-        val musicRow = volumeRow("Música", 100, false,
-            onVolume = { service?.setMusicVolume(it) },
+        val musicRow = volumeRow("Música", (stagePreferences.getInt("music_volume", 100)), false,
+            onVolume = {
+                stagePreferences.edit().putInt("music_volume", (it * 100).toInt()).apply()
+                service?.setMusicVolume(it)
+            },
             onMute = { muted ->
                 musicMuted = muted
+                stagePreferences.edit().putBoolean("music_muted", muted).apply()
                 service?.setMusicMuted(muted)
                 renderMute(musicMute, muted)
             })
         musicSeek = musicRow.first
         musicMute = musicRow.second
-        renderMute(musicMute, true)
+        renderMute(musicMute, stagePreferences.getBoolean("music_muted", true))
         mix.addView(musicRow.third)
 
-        val clickRow = volumeRow("Click", 100, true,
-            onVolume = { service?.setClickVolume(it) },
+        val clickRow = volumeRow("Click", stagePreferences.getInt("click_volume", 100), true,
+            onVolume = {
+                stagePreferences.edit().putInt("click_volume", (it * 100).toInt()).apply()
+                service?.setClickVolume(it)
+            },
             onMute = { muted ->
                 clickMuted = muted
+                stagePreferences.edit().putBoolean("click_muted", muted).apply()
                 service?.setClickMuted(muted)
                 renderMute(clickMute, muted)
                 renderBeatDot()
@@ -489,10 +533,14 @@ class LiveScreen(context: Context, private val db: LocalDb) : LinearLayout(conte
         clickMute = clickRow.second
         mix.addView(clickRow.third)
 
-        val padRow = volumeRow("Pad", 50, false,
-            onVolume = { service?.setPadVolume(it) },
+        val padRow = volumeRow("Pad", stagePreferences.getInt("pad_volume", 50), false,
+            onVolume = {
+                stagePreferences.edit().putInt("pad_volume", (it * 100).toInt()).apply()
+                service?.setPadVolume(it)
+            },
             onMute = { muted ->
                 padMuted = muted
+                stagePreferences.edit().putBoolean("pad_muted", muted).apply()
                 service?.setPadMuted(muted)
                 renderMute(padMute, muted)
             })
@@ -500,7 +548,7 @@ class LiveScreen(context: Context, private val db: LocalDb) : LinearLayout(conte
         padMute = padRow.second
         mix.addView(padRow.third)
         mix.addView(
-            buildPadToneCard(),
+            buildPadLayersCard(),
             LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
                 topMargin = context.dp(if (isLandscape) 5f else 8f)
             }
@@ -508,50 +556,155 @@ class LiveScreen(context: Context, private val db: LocalDb) : LinearLayout(conte
         return mix
     }
 
-    private fun buildPadToneCard(): LinearLayout {
+    private fun buildPadLayersCard(): LinearLayout {
         val card = LinearLayout(context).apply {
-            orientation = HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(context.dp(10f), context.dp(7f), context.dp(10f), context.dp(7f))
-            background = context.rounded(Palette.SURFACE_RAISED, 14f, Palette.BORDER, 1f)
-        }
-        val source = LinearLayout(context).apply {
             orientation = VERTICAL
             gravity = Gravity.CENTER_VERTICAL
+            setPadding(context.dp(10f), context.dp(6f), context.dp(10f), context.dp(6f))
+            background = context.rounded(Palette.SURFACE_RAISED, 14f, Palette.BORDER, 1f)
         }
-        source.addView(label("PAD ATUAL", 9f, Palette.MUTED, bold = true).apply { letterSpacing = 0.12f })
-        source.addView(label("Sustentado", 14f, Palette.TEXT, bold = true).apply {
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
-        })
-        card.addView(
-            source,
-            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginEnd = context.dp(10f)
-            }
-        )
+        val header = LinearLayout(context).apply {
+            orientation = HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        header.addView(label("PAD • 3 CAMADAS", 9f, Palette.MUTED, bold = true).apply {
+            letterSpacing = 0.12f
+        }, LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
+        header.addView(padToneButton("Trocar tom") { showPadToneSelection() },
+            LinearLayout.LayoutParams(context.dp(112f), context.dp(42f)))
+        card.addView(header)
 
-        card.addView(
-            padToneButton("Tom −") { changePadTone(-1) },
-            LinearLayout.LayoutParams(context.dp(82f), context.dp(48f))
-        )
-        padKeyValue = label("Tom: C", 17f, Palette.ACCENT, bold = true).apply {
+        val layers = LinearLayout(context).apply {
+            orientation = HORIZONTAL
             gravity = Gravity.CENTER
+        }
+        listOf("Shimmer", "Guitar", "Custom").forEach { name ->
+            layers.addView(label(name, 12f, Palette.TEXT, bold = true).apply {
+                gravity = Gravity.CENTER
+                background = context.rounded(Palette.SURFACE_SOFT, 12f, Palette.BORDER, 1f)
+                setPadding(context.dp(4f), context.dp(7f), context.dp(4f), context.dp(7f))
+            }, LinearLayout.LayoutParams(0, context.dp(38f), 1f).apply {
+                marginStart = context.dp(3f)
+                marginEnd = context.dp(3f)
+                topMargin = context.dp(5f)
+            })
+        }
+        card.addView(layers)
+        listOf("shimmer" to "Shimmer", "guitar" to "Guitar", "custom" to "Custom").forEach { (key, title) ->
+            val row = volumeRow(
+                title,
+                stagePreferences.getInt("pad_${key}_volume", 85),
+                false,
+                onVolume = {
+                    stagePreferences.edit().putInt("pad_${key}_volume", (it * 100).toInt()).apply()
+                    service?.setPadLayerVolume(key, it)
+                },
+                onMute = { muted ->
+                    stagePreferences.edit().putBoolean("pad_${key}_muted", muted).apply()
+                    service?.setPadLayerMuted(key, muted)
+                    padLayerMutes[key]?.let { renderMute(it, muted) }
+                }
+            )
+            padLayerSeeks[key] = row.first
+            padLayerMutes[key] = row.second
+            renderMute(row.second, stagePreferences.getBoolean("pad_${key}_muted", false))
+            card.addView(row.third)
+        }
+        padKeyValue = label("Tom: ${service?.padKeyValue() ?: "C"}", 14f, Palette.ACCENT, bold = true).apply {
+            gravity = Gravity.CENTER
+            setPadding(0, context.dp(4f), 0, 0)
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
         }
-        card.addView(
-            padKeyValue,
-            LinearLayout.LayoutParams(context.dp(92f), context.dp(48f)).apply {
-                marginStart = context.dp(8f)
-                marginEnd = context.dp(8f)
-            }
-        )
-        card.addView(
-            padToneButton("Tom +") { changePadTone(1) },
-            LinearLayout.LayoutParams(context.dp(82f), context.dp(48f))
-        )
+        card.addView(padKeyValue)
         return card
+    }
+
+    private fun showPadToneSelection() {
+        val dialog = Dialog(context)
+        val sheet = LinearLayout(context).apply {
+            orientation = VERTICAL
+            setPadding(context.dp(18f), context.dp(16f), context.dp(18f), context.dp(18f))
+            background = context.rounded(Palette.SURFACE, 22f, Palette.BORDER)
+        }
+        sheet.addView(label("Selecionar tom do Pad", 21f, Palette.TEXT, bold = true))
+        val keys = listOf("C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B")
+        val grid = LinearLayout(context).apply { orientation = VERTICAL }
+        keys.chunked(3).forEach { group ->
+            val row = LinearLayout(context).apply { orientation = HORIZONTAL }
+            group.forEach { key ->
+                val item = label(key, 18f, Palette.TEXT, bold = true).apply {
+                    gravity = Gravity.CENTER
+                    background = context.rounded(
+                        if (key == service?.padKeyValue()) Palette.ACCENT_DARK else Palette.SURFACE_SOFT,
+                        14f, if (key == service?.padKeyValue()) Palette.ACCENT else Palette.BORDER, 1f
+                    )
+                    clickable(this) {
+                        service?.setPadKey(key)
+                        padKeyValue.text = "Tom: $key"
+                        dialog.dismiss()
+                    }
+                }
+                row.addView(item, LinearLayout.LayoutParams(0, context.dp(64f), 1f).apply {
+                    setMargins(context.dp(5f), context.dp(5f), context.dp(5f), context.dp(5f))
+                })
+            }
+            grid.addView(row)
+        }
+        sheet.addView(grid)
+        dialog.setContentView(sheet)
+        dialog.show()
+        dialog.window?.apply {
+            setBackgroundDrawableResource(android.R.color.transparent)
+            addFlags(android.view.WindowManager.LayoutParams.FLAG_DIM_BEHIND)
+            attributes = attributes.apply { dimAmount = 0.72f }
+            setLayout((context.resources.displayMetrics.widthPixels * 0.72f).toInt(),
+                android.view.WindowManager.LayoutParams.WRAP_CONTENT)
+        }
+    }
+
+    private fun showStageMixSettings() {
+        val dialog = Dialog(context)
+        val sheet = LinearLayout(context).apply {
+            orientation = VERTICAL
+            setPadding(context.dp(18f), context.dp(16f), context.dp(18f), context.dp(18f))
+            background = context.rounded(Palette.SURFACE, 22f, Palette.BORDER)
+        }
+        sheet.addView(label("Configuração do Mix de Palco", 21f, Palette.TEXT, bold = true))
+        sheet.addView(label("Defina volume e estado inicial de Música, Click e Pad.", 12f, Palette.TEXT_DIM))
+        fun addTrack(name: String, volumeKey: String, mutedKey: String, setter: (Float) -> Unit, muteSetter: (Boolean) -> Unit) {
+            val row = volumeRow(
+                name,
+                stagePreferences.getInt(volumeKey, if (name == "Pad") 50 else 100),
+                name == "Click",
+                onVolume = {
+                    stagePreferences.edit().putInt(volumeKey, (it * 100).toInt()).apply()
+                    setter(it)
+                },
+                onMute = {
+                    stagePreferences.edit().putBoolean(mutedKey, it).apply()
+                    muteSetter(it)
+                }
+            )
+            renderMute(row.second, stagePreferences.getBoolean(mutedKey, name == "Música"))
+            sheet.addView(row.third)
+        }
+        addTrack("Música", "music_volume", "music_muted", { service?.setMusicVolume(it) }, { service?.setMusicMuted(it) })
+        addTrack("Click", "click_volume", "click_muted", { service?.setClickVolume(it) }, { service?.setClickMuted(it) })
+        addTrack("Pad", "pad_volume", "pad_muted", { service?.setPadVolume(it) }, { service?.setPadMuted(it) })
+        sheet.addView(pillButton("CONCLUIR") { dialog.dismiss() },
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, context.dp(52f)).apply {
+                topMargin = context.dp(10f)
+            })
+        dialog.setContentView(sheet)
+        dialog.show()
+        dialog.window?.apply {
+            setBackgroundDrawableResource(android.R.color.transparent)
+            addFlags(android.view.WindowManager.LayoutParams.FLAG_DIM_BEHIND)
+            attributes = attributes.apply { dimAmount = 0.72f }
+            setLayout((context.resources.displayMetrics.widthPixels * 0.84f).toInt(),
+                (context.resources.displayMetrics.heightPixels * 0.82f).toInt())
+        }
     }
 
     private fun padToneButton(textValue: String, action: () -> Unit): TextView =
@@ -750,13 +903,16 @@ class LiveScreen(context: Context, private val db: LocalDb) : LinearLayout(conte
         val bar = LinearLayout(context).apply {
             orientation = HORIZONTAL
             gravity = Gravity.CENTER
-            val v = if (isLandscape) 8 else 12
+            val v = if (isLandscape) 4 else 12
             setPadding(context.dp(14f), context.dp(v.toFloat()), context.dp(14f), context.dp(v.toFloat()))
             background = context.rounded(Palette.SURFACE_RAISED, 28f, Palette.BORDER, 1f)
         }
         val previous = transportButton("◀◀", 24f, sideSize, "Música anterior") { moveSong(-1) }
         val next = transportButton("▶▶", 24f, sideSize, "Próxima música") { moveSong(1) }
-        val stop = transportButton("■", 26f, sideSize, "Parar") { service?.stop() }
+        val stop = transportButton("■", 26f, sideSize, "Parar") {
+            service?.stop()
+            padsLoopsPanel?.stopAll()
+        }
         playButton = label("▶", if (isLandscape) 30f else 28f, Palette.BG, bold = true).apply {
             gravity = Gravity.CENTER
             background = context.rounded(Palette.ACCENT, 50f)
@@ -777,8 +933,8 @@ class LiveScreen(context: Context, private val db: LocalDb) : LinearLayout(conte
         bar.addView(horizontalSpace())
         bar.addView(next)
         addView(bar, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
-            topMargin = context.dp(if (isLandscape) 6f else 8f)
-            bottomMargin = context.dp(if (isLandscape) 6f else 10f)
+            topMargin = context.dp(if (isLandscape) 2f else 8f)
+            bottomMargin = context.dp(if (isLandscape) 2f else 10f)
         })
     }
 
@@ -1156,6 +1312,10 @@ class LiveScreen(context: Context, private val db: LocalDb) : LinearLayout(conte
             musicSeek.progress = (live.musicVolumeValue() * 100).toInt()
             clickSeek.progress = (live.clickVolumeValue() * 100).toInt()
             padSeek.progress = (live.padVolumeValue() * 100).toInt()
+            listOf("shimmer", "guitar", "custom").forEach { layer ->
+                padLayerSeeks[layer]?.progress = (live.padLayerVolumeValue(layer) * 100).toInt()
+                padLayerMutes[layer]?.let { renderMute(it, live.padLayerIsMuted(layer)) }
+            }
             renderMute(musicMute, musicMuted)
             renderMute(clickMute, clickMuted)
             renderMute(padMute, padMuted)
@@ -1350,6 +1510,8 @@ class LiveScreen(context: Context, private val db: LocalDb) : LinearLayout(conte
 
     override fun onDetachedFromWindow() {
         handler.removeCallbacksAndMessages(null)
+        padsLoopsPanel?.release()
+        padsLoopsPanel = null
         service?.setListener(null)
         if (bound) {
             runCatching { context.unbindService(connection) }

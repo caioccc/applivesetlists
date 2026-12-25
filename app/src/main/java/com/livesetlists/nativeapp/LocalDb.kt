@@ -306,6 +306,45 @@ class LocalDb(context: Context) : SQLiteOpenHelper(context, "live-setlists.sqlit
         }
     }
 
+    fun removeSyncedSetlistsNotIn(syncIds: Set<String>) {
+        val db = writableDatabase
+        val where = if (syncIds.isEmpty()) "sync_id <> ''" else {
+            "sync_id <> '' AND sync_id NOT IN (${syncIds.joinToString(",") { "?" }})"
+        }
+        val ids = mutableListOf<String>()
+        db.rawQuery("SELECT id FROM setlists WHERE $where", syncIds.takeIf { it.isNotEmpty() }?.toTypedArray()).use { cursor ->
+            while (cursor.moveToNext()) ids += cursor.getString(0)
+        }
+        ids.forEach { id ->
+            db.delete("setlist_songs", "setlist_id=?", arrayOf(id))
+            db.delete("setlists", "id=?", arrayOf(id))
+        }
+    }
+
+    fun removeSyncedSongsNotIn(syncIds: Set<String>): List<String> {
+        val db = writableDatabase
+        val where = if (syncIds.isEmpty()) "sync_id <> ''" else {
+            "sync_id <> '' AND sync_id NOT IN (${syncIds.joinToString(",") { "?" }})"
+        }
+        val paths = mutableListOf<String>()
+        db.rawQuery(
+            "SELECT file_path FROM songs WHERE $where",
+            syncIds.takeIf { it.isNotEmpty() }?.toTypedArray()
+        ).use { cursor ->
+            while (cursor.moveToNext()) paths += cursor.getString(0)
+        }
+        db.rawQuery("SELECT id FROM songs WHERE $where", syncIds.takeIf { it.isNotEmpty() }?.toTypedArray()).use { cursor ->
+            while (cursor.moveToNext()) {
+                val id = cursor.getString(0)
+                db.delete("sections", "song_id=?", arrayOf(id))
+                db.delete("chords", "song_id=?", arrayOf(id))
+                db.delete("setlist_songs", "song_id=?", arrayOf(id))
+            }
+        }
+        db.delete("songs", where, syncIds.takeIf { it.isNotEmpty() }?.toTypedArray())
+        return paths
+    }
+
     fun deleteSetlist(id: Long) {
         writableDatabase.delete("setlist_songs", "setlist_id=?", arrayOf(id.toString()))
         writableDatabase.delete("setlists", "id=?", arrayOf(id.toString()))

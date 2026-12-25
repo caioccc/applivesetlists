@@ -3,6 +3,7 @@ package com.livesetlists.nativeapp
 import android.animation.ValueAnimator
 import android.app.Dialog
 import android.content.Context
+import android.content.SharedPreferences
 import android.media.AudioAttributes
 import android.media.MediaPlayer
 import android.media.SoundPool
@@ -16,6 +17,11 @@ import java.io.IOException
 import java.util.Locale
 
 class PadsLoopsScreen(context: Context) : LinearLayout(context) {
+    private val preferences: SharedPreferences =
+        context.getSharedPreferences("pads_loops_preferences", Context.MODE_PRIVATE)
+    private val selectedOneShotsKey = "selected_one_shots"
+    private val selectedLoopKey = "selected_loop"
+    private var initialSelectionShown = false
     private data class Layer(
         val title: String,
         val folder: String,
@@ -47,6 +53,7 @@ class PadsLoopsScreen(context: Context) : LinearLayout(context) {
     private var previewPlayer: MediaPlayer? = null
     private var activePadButton: TextView? = null
     private var activePadKey: String? = null
+    private val padButtons = mutableMapOf<String, TextView>()
     private var padPlaybackGeneration = 0
     private var padPlayersRemaining = 0
     private var soundPool: SoundPool? = null
@@ -62,8 +69,34 @@ class PadsLoopsScreen(context: Context) : LinearLayout(context) {
         build()
     }
 
+    fun maybeShowInitialSelection() {
+        if (initialSelectionShown || preferences.getBoolean("one_shots_configured", false)) return
+        initialSelectionShown = true
+        post { showOneShotSelection() }
+    }
+
+    fun openOneShotSettings() {
+        initialSelectionShown = true
+        showOneShotSelection()
+    }
+
+    fun stopAll() {
+        padPlaybackGeneration += 1
+        layers.forEach { layer ->
+            runCatching { layer.player?.stop() }
+            runCatching { layer.player?.release() }
+            layer.player = null
+        }
+        activePadButton?.background = defaultButtonBackground()
+        activePadButton = null
+        activePadKey = null
+        stopLoop()
+        streams.forEach { stream -> soundPool?.stop(stream) }
+        streams.clear()
+    }
+
     fun release() {
-        layers.forEach { it.player?.release(); it.player = null }
+        stopAll()
         loopPlayer?.release()
         loopPlayer = null
         soundPool?.release()
@@ -93,6 +126,10 @@ class PadsLoopsScreen(context: Context) : LinearLayout(context) {
             previewPlayer?.release()
             previewPlayer = null
             dialog.dismiss()
+            preferences.edit()
+                .putStringSet(selectedOneShotsKey, selectedOneShotPaths.toSet())
+                .putBoolean("one_shots_configured", true)
+                .apply()
             rebuildOneShotGrid()
             onConfirmed()
         }
@@ -144,6 +181,41 @@ class PadsLoopsScreen(context: Context) : LinearLayout(context) {
         previewPlayer = createPlayer(path, 1f, false)
     }
 
+    private fun showPadSelection() {
+        val dialog = Dialog(context)
+        val sheet = LinearLayout(context).apply {
+            orientation = VERTICAL
+            setPadding(context.dp(18f), context.dp(16f), context.dp(18f), context.dp(18f))
+            background = context.rounded(Palette.SURFACE, 22f, Palette.BORDER)
+        }
+        sheet.addView(title("Selecionar Pad", 22f))
+        sheet.addView(title("Escolha o tom para as camadas ativas.", 12f))
+        val grid = LinearLayout(context).apply { orientation = VERTICAL }
+        keys.chunked(3).forEach { rowKeys ->
+            val row = LinearLayout(context).apply { orientation = HORIZONTAL }
+            rowKeys.forEach { key ->
+                val padButton = button(key, 18f) {
+                    playPad(key, padButtons[key] ?: it)
+                    dialog.dismiss()
+                }
+                row.addView(padButton, LinearLayout.LayoutParams(0, context.dp(68f), 1f).apply {
+                    setMargins(context.dp(5f), context.dp(5f), context.dp(5f), context.dp(5f))
+                })
+            }
+            grid.addView(row)
+        }
+        sheet.addView(grid)
+        dialog.setContentView(sheet)
+        dialog.show()
+        dialog.window?.apply {
+            setBackgroundDrawableResource(android.R.color.transparent)
+            addFlags(android.view.WindowManager.LayoutParams.FLAG_DIM_BEHIND)
+            attributes = attributes.apply { dimAmount = 0.72f }
+            setLayout((context.resources.displayMetrics.widthPixels * 0.72f).toInt(),
+                android.view.WindowManager.LayoutParams.WRAP_CONTENT)
+        }
+    }
+
     private fun showLoopSelection() {
         val dialog = Dialog(context)
         val sheet = LinearLayout(context).apply {
@@ -186,7 +258,8 @@ class PadsLoopsScreen(context: Context) : LinearLayout(context) {
                     LinearLayout.LayoutParams(context.dp(92f), context.dp(48f)))
                 row.setOnClickListener {
                     selectedLoopPath = path
-                    render()
+                            preferences.edit().putString(selectedLoopKey, path).apply()
+                            render()
                 }
                 val params = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, context.dp(64f))
                 params.setMargins(0, context.dp(4f), 0, context.dp(4f))
@@ -211,8 +284,8 @@ class PadsLoopsScreen(context: Context) : LinearLayout(context) {
         val body = root.getChildAt(0) as? LinearLayout ?: return
         if (body.childCount < 2) return
         body.removeViewAt(1)
-        body.addView(buildLoops(), LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f).apply {
-            marginStart = context.dp(10f)
+        body.addView(buildLoops(), LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
+            topMargin = context.dp(8f)
         })
     }
 
@@ -220,7 +293,9 @@ class PadsLoopsScreen(context: Context) : LinearLayout(context) {
         val root = getChildAt(0) as? ScrollView ?: return
         val body = root.getChildAt(0) as? LinearLayout ?: return
         body.removeViews(1, body.childCount - 1)
-        body.addView(buildLoops(), LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f).apply { marginStart = context.dp(6f) })
+        body.addView(buildLoops(), LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
+            topMargin = context.dp(8f)
+        })
     }
 
     private fun loadCatalog() {
@@ -231,7 +306,11 @@ class PadsLoopsScreen(context: Context) : LinearLayout(context) {
         }
         loopFiles += assetFiles("sounds/loops").filter { isAudio(it) }
         oneShotFiles += assetFiles("sounds/drum_pads").filter { isAudio(it) }
-        selectedLoopPath = loopFiles.firstOrNull()
+        val savedLoop = preferences.getString(selectedLoopKey, null)
+        selectedLoopPath = savedLoop?.takeIf { it in loopFiles } ?: loopFiles.firstOrNull()
+        preferences.getStringSet(selectedOneShotsKey, emptySet())?.let { saved ->
+            selectedOneShotPaths += oneShotFiles.filter { it in saved }.take(16)
+        }
     }
 
     private fun assetFiles(path: String): List<String> {
@@ -273,25 +352,31 @@ class PadsLoopsScreen(context: Context) : LinearLayout(context) {
     private fun build() {
         val scroll = ScrollView(context).apply { isFillViewport = true }
         val body = LinearLayout(context).apply {
-            orientation = if (resources.configuration.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE) HORIZONTAL else VERTICAL
+            orientation = VERTICAL
             setPadding(context.dp(12f), context.dp(8f), context.dp(12f), context.dp(16f))
         }
-        val pads = buildPads()
         val loops = buildLoops()
-        body.addView(pads, LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = context.dp(6f) })
-        body.addView(loops, LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f).apply { marginStart = context.dp(6f) })
+        body.addView(loops, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
         scroll.addView(body)
         addView(scroll, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f))
     }
 
     private fun buildPads(): View {
         val panel = LinearLayout(context).apply { orientation = VERTICAL; asCard(Palette.SURFACE, 18f) }
-        panel.addView(title("PADS MIXER • LAYERS"))
+        val header = LinearLayout(context).apply {
+            orientation = HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        header.addView(title("PADS MIXER • LAYERS"), LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
+        header.addView(button("⚙", 20f) { showPadSelection() },
+            LinearLayout.LayoutParams(context.dp(54f), context.dp(50f)))
+        panel.addView(header)
         val grid = LinearLayout(context).apply { orientation = VERTICAL }
         keys.chunked(4).forEach { rowKeys ->
             val row = LinearLayout(context).apply { orientation = HORIZONTAL }
             rowKeys.forEach { key ->
                 val button = button(key, 18f) { playPad(key, it) }
+                padButtons[key] = button
                 row.addView(button, LinearLayout.LayoutParams(0, context.dp(72f), 1f).apply {
                     setMargins(context.dp(4f), context.dp(4f), context.dp(4f), context.dp(4f))
                 })
@@ -360,7 +445,14 @@ class PadsLoopsScreen(context: Context) : LinearLayout(context) {
 
     private fun buildLoops(): View {
         val panel = LinearLayout(context).apply { orientation = VERTICAL; asCard(Palette.SURFACE, 18f) }
-        panel.addView(title("LOOPS & SAMPLES"))
+        val header = LinearLayout(context).apply {
+            orientation = HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        header.addView(title("LOOPS & SAMPLES"), LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
+        header.addView(button("⚙", 20f) { openOneShotSettings() },
+            LinearLayout.LayoutParams(context.dp(54f), context.dp(50f)))
+        panel.addView(header)
         val selectedLoopLabel = title(
             selectedLoopPath?.let { "Loop atual: ${loopName(it)}" } ?: "Nenhum loop selecionado",
             13f

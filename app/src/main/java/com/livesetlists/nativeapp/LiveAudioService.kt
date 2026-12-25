@@ -12,6 +12,7 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
+import android.os.SystemClock
 import androidx.core.app.NotificationCompat
 import java.io.File
 
@@ -32,7 +33,7 @@ class LiveAudioService : Service() {
 
     private var music: MediaPlayer? = null
     private var click: MediaPlayer? = null
-    private var pad: MediaPlayer? = null
+    private val padPlayers = mutableMapOf<String, MediaPlayer>()
     private var countIn: MediaPlayer? = null
 
     private var currentSong: Song? = null
@@ -44,6 +45,16 @@ class LiveAudioService : Service() {
     private var musicVolume = 1f
     private var clickVolume = 1f
     private var padVolume = 0.5f
+    private val padLayerVolumes = mutableMapOf(
+        "shimmer" to 0.85f,
+        "guitar" to 0.85f,
+        "custom" to 0.85f
+    )
+    private val padLayerMuted = mutableMapOf(
+        "shimmer" to false,
+        "guitar" to false,
+        "custom" to false
+    )
     private var musicMuted = true
     private var clickMuted = false
     private var padMuted = false
@@ -59,6 +70,7 @@ class LiveAudioService : Service() {
     private var beatTask: Runnable? = null
     private var loopTask: Runnable? = null
     private var wakeLock: PowerManager.WakeLock? = null
+    private var padFadeToken = 0
 
     override fun onCreate() {
         super.onCreate()
@@ -108,6 +120,10 @@ class LiveAudioService : Service() {
     fun clickVolumeValue(): Float = clickVolume
 
     fun padVolumeValue(): Float = padVolume
+
+    fun padLayerVolumeValue(layer: String): Float = padLayerVolumes[layer] ?: 0.85f
+
+    fun padLayerIsMuted(layer: String): Boolean = padLayerMuted[layer] ?: false
 
     fun loopIsEnabled(): Boolean = loopEnabled
 
@@ -168,7 +184,7 @@ class LiveAudioService : Service() {
         stopLoopWatch()
         stopCountIn()
         runCatching { music?.pause() }
-        runCatching { pad?.pause() }
+        padPlayers.values.forEach { runCatching { it.pause() } }
         releaseWakeLock()
         updateNotification()
         listener?.onPlaybackChanged(false)
@@ -181,7 +197,7 @@ class LiveAudioService : Service() {
         stopCountIn()
         runCatching { music?.pause() }
         runCatching { music?.seekTo(0) }
-        runCatching { pad?.pause() }
+        padPlayers.values.forEach { runCatching { it.pause() } }
         releaseWakeLock()
         if (foregroundStarted) {
             stopForeground(STOP_FOREGROUND_REMOVE)
@@ -209,6 +225,12 @@ class LiveAudioService : Service() {
         applyVolumes()
     }
 
+    fun setPadLayerVolume(layer: String, value: Float) {
+        if (layer !in padLayerVolumes) return
+        padLayerVolumes[layer] = value.coerceIn(0f, 1f)
+        applyVolumes()
+    }
+
     fun setMusicMuted(value: Boolean) {
         musicMuted = value
         applyVolumes()
@@ -220,7 +242,17 @@ class LiveAudioService : Service() {
     }
 
     fun setPadMuted(value: Boolean) {
+        if (padMuted == value) return
         padMuted = value
+        if (value) fadeOutPads() else {
+            padFadeToken += 1
+            applyVolumes()
+        }
+    }
+
+    fun setPadLayerMuted(layer: String, value: Boolean) {
+        if (layer !in padLayerMuted) return
+        padLayerMuted[layer] = value
         applyVolumes()
     }
 
@@ -245,12 +277,13 @@ class LiveAudioService : Service() {
 
     fun setPadKey(key: String) {
         val normalized = normalizePadKey(key)
-        if (normalized == currentPadKey && pad != null) return
-        val wasPlaying = runCatching { pad?.isPlaying == true }.getOrDefault(false)
-        runCatching { pad?.release() }
-        pad = null
-        loadPad(normalized)
-        if (wasPlaying) startPad()
+        if (normalized == currentPadKey && padPlayers.isNotEmpty()) return
+        val wasPlaying = padPlayers.values.any { runCatching { it.isPlaying }.getOrDefault(false) }
+        fadeOutPads {
+            releasePadPlayers()
+            loadPad(normalized)
+            if (wasPlaying && !padMuted) startPad()
+        }
     }
 
     fun shiftPadTone(delta: Int): String {
@@ -272,7 +305,43 @@ class LiveAudioService : Service() {
 
     private fun startPad() {
         if (padMissing) return
-        runCatching { pad?.start() }
+        padPlayers.values.forEach { player -> runCatching { player.start() } }
+    }
+
+    private fun fadeOutPads(onComplete: () -> Unit = {}) {
+        val players = padPlayers.values.toList()
+        if (players.isEmpty()) {
+            onComplete()
+            return
+        }
+        val token = ++padFadeToken
+        val startVolumes = players.map { player ->
+            val layer = padPlayers.entries.firstOrNull { it.value == player }?.key
+            val layerLevel = if (layer != null && padLayerMuted[layer] == true) {
+                0f
+            } else {
+                padVolume * (padLayerVolumes[layer] ?: 0.85f)
+            }
+            player to if (padMuted) 0f else layerLevel
+        }
+        val startedAt = SystemClock.uptimeMillis()
+        val duration = 280L
+        val fade = object : Runnable {
+            override fun run() {
+                if (token != padFadeToken) return
+                val progress = ((SystemClock.uptimeMillis() - startedAt).toFloat() / duration).coerceIn(0f, 1f)
+                startVolumes.forEach { (player, volume) ->
+                    val level = volume * (1f - progress)
+                    runCatching { player.setVolume(level, level) }
+                }
+                if (progress < 1f) {
+                    handler.postDelayed(this, 16L)
+                } else {
+                    onComplete()
+                }
+            }
+        }
+        handler.post(fade)
     }
 
     private fun atSongStart(): Boolean {
@@ -374,7 +443,7 @@ class LiveAudioService : Service() {
         isPlaying = false
         stopBeat()
         stopLoopWatch()
-        runCatching { pad?.pause() }
+        padPlayers.values.forEach { runCatching { it.pause() } }
         releaseWakeLock()
         listener?.onPlaybackChanged(false)
         updateNotification()
@@ -397,19 +466,23 @@ class LiveAudioService : Service() {
         currentPadKey = normalizePadKey(key)
         padMissing = false
         val name = padNames[currentPadKey] ?: "c"
-        val file = copyAsset("Pads/$name.m4a")
-        if (file == null) {
-            padMissing = true
-            return
+        val layers = listOf(
+            "shimmer" to "sounds/shimmer_pads/shimmer_$name.mp3",
+            "guitar" to "sounds/guitar_pads/guitar_$name.mp3",
+            "custom" to "sounds/pads_cont/$name.m4a"
+        )
+        layers.forEach { (layer, asset) ->
+            val file = copyAsset(asset) ?: return@forEach
+            val player = runCatching {
+                MediaPlayer().apply {
+                    setDataSource(file)
+                    isLooping = true
+                    prepare()
+                }
+            }.getOrNull()
+            if (player != null) padPlayers[layer] = player
         }
-        pad = runCatching {
-            MediaPlayer().apply {
-                setDataSource(file)
-                isLooping = true
-                prepare()
-            }
-        }.getOrNull()
-        if (pad == null) padMissing = true
+        padMissing = padPlayers.isEmpty()
         applyVolumes()
     }
 
@@ -426,7 +499,11 @@ class LiveAudioService : Service() {
         val padLevel = if (padMuted) 0f else padVolume
         val clickLevel = if (clickMuted) 0f else clickVolume
         music?.setVolume(if (musicMuted) 0f else musicVolume, 0f)
-        pad?.setVolume(padLevel, padLevel)
+        padPlayers.forEach { (layer, player) ->
+            val layerLevel = if (padLayerMuted[layer] == true) 0f else padLayerVolumes[layer] ?: 0.85f
+            val volume = padLevel * layerLevel
+            player.setVolume(volume, volume)
+        }
         click?.setVolume(clickLevel, clickLevel)
         countIn?.setVolume(clickLevel, clickLevel)
     }
@@ -435,10 +512,14 @@ class LiveAudioService : Service() {
         stopCountIn()
         runCatching { music?.release() }
         runCatching { click?.release() }
-        runCatching { pad?.release() }
+        releasePadPlayers()
         music = null
         click = null
-        pad = null
+    }
+
+    private fun releasePadPlayers() {
+        padPlayers.values.forEach { runCatching { it.release() } }
+        padPlayers.clear()
     }
 
     private fun acquireWakeLock() {

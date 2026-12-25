@@ -50,6 +50,8 @@ class SyncWorker(context: Context, params: WorkerParameters) : CoroutineWorker(c
     private suspend fun synchronize(payload: JSONObject, pairing: SyncPrefs.Pairing): androidx.work.Data {
         val client = SyncClient(pairing.url, pairing.token)
         val remotes = parseSongs(payload.optJSONArray("songs") ?: JSONArray())
+        val removedPaths = db.removeSyncedSongsNotIn(remotes.map { it.syncId }.toSet())
+        removedPaths.forEach { path -> runCatching { File(path).delete() } }
         val localSongs = db.songs()
         val bySync = localSongs.filter { it.syncId.isNotBlank() }.associateBy { it.syncId }.toMutableMap()
         val byFile = localSongs.associateBy { File(it.path).name.lowercase() }.toMutableMap()
@@ -157,8 +159,11 @@ class SyncWorker(context: Context, params: WorkerParameters) : CoroutineWorker(c
         val setlistsByName = localSetlists.associateBy { it.name.lowercase() }.toMutableMap()
         var setlistsUpdated = 0
         val setlists = payload.optJSONArray("setlists") ?: JSONArray()
-        for (index in 0 until setlists.length()) {
-            val remote = parseSetlist(setlists.getJSONObject(index))
+        val remoteSetlists = buildList {
+            for (index in 0 until setlists.length()) add(parseSetlist(setlists.getJSONObject(index)))
+        }
+        db.removeSyncedSetlistsNotIn(remoteSetlists.map { it.syncId }.filter { it.isNotBlank() }.toSet())
+        for (remote in remoteSetlists) {
             if (remote.syncId.isBlank()) continue
             val match = setlistsBySync[remote.syncId] ?: setlistsByName[remote.name.lowercase()]
             val setlistId = db.upsertSyncedSetlist(
