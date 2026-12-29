@@ -132,6 +132,7 @@ class SyncWorker(context: Context, params: WorkerParameters) : CoroutineWorker(c
                 preferredId = plan.localId,
                 preserveMetadata = plan.preserveMetadata
             )
+            plan.remote.loopPath?.let { db.setSongLoop(songId, it, plan.remote.loopVolume) }
             if (!plan.preserveSections) {
                 db.replaceSections(
                     songId,
@@ -215,8 +216,12 @@ class SyncWorker(context: Context, params: WorkerParameters) : CoroutineWorker(c
                     tempo = if (chord.has("tempo") && !chord.isNull("tempo")) chord.optInt("tempo") else null
                 )
             }
+            val loop = item.optJSONObject("loop")
             add(
                 RemoteSong(
+                    // null = Desktop antigo (não altera); "" = música sem loop
+                    loopPath = if (item.has("loop")) loop?.optString("path", "").orEmpty() else null,
+                    loopVolume = loop?.optInt("volume", 80) ?: 80,
                     syncId = syncId,
                     fileName = item.optString("file_name", "$syncId.mp3"),
                     audioAvailable = item.optBoolean("audio_available", false),
@@ -326,7 +331,9 @@ class SyncWorker(context: Context, params: WorkerParameters) : CoroutineWorker(c
         val musicalKey: String,
         val stageNotes: String,
         val sections: List<RemoteSection>,
-        val chords: List<RemoteChord>
+        val chords: List<RemoteChord>,
+        val loopPath: String?,
+        val loopVolume: Int
     )
 
     private data class RemoteSection(val name: String, val startMs: Long, val endMs: Long?)

@@ -993,6 +993,8 @@ class LiveScreen(context: Context, private val db: LocalDb) : LinearLayout(conte
         selectedSectionId = null
         lastDuration = 0L
         renderSongDetails()
+        val stored = db.song(song.id) ?: song
+        padsLoopsPanel?.setSongLoop(stored.loopPath, stored.loopVolume)
         if (loadService) {
             service?.loadSession(song, sections)
             if (autoplay) service?.play()
@@ -1228,6 +1230,7 @@ class LiveScreen(context: Context, private val db: LocalDb) : LinearLayout(conte
     private fun refreshPlaybackUi() {
         val live = service ?: return
         val song = selectedSong ?: return
+        padsLoopsPanel?.followPlayback(live.isPlaying() && !live.isCountingIn())
         val position = live.position()
         val duration = live.duration().let { if (it > 0) it else song.durationMs }
         if (duration > 0 && duration != lastDuration) {

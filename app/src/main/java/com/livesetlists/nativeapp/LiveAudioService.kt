@@ -129,6 +129,8 @@ class LiveAudioService : Service() {
 
     fun countInIsEnabled(): Boolean = countInEnabled
 
+    fun isCountingIn(): Boolean = countInActive
+
     fun loadSession(song: Song, songSections: List<Section>) {
         releasePlayers()
         currentSong = song

@@ -49,6 +49,8 @@ class PadsLoopsScreen(context: Context) : LinearLayout(context) {
     private var loopPlaying = false
     private var loopSyncEnabled = false
     private var selectedLoopPath: String? = null
+    private var songLoopPath: String? = null
+    private var followingPlayback = false
     private val selectedOneShotPaths = mutableListOf<String>()
     private var previewPlayer: MediaPlayer? = null
     private var activePadButton: TextView? = null
@@ -78,6 +80,28 @@ class PadsLoopsScreen(context: Context) : LinearLayout(context) {
     fun openOneShotSettings() {
         initialSelectionShown = true
         showOneShotSelection()
+    }
+
+    /** Aplica o loop da música aberta sem alterar a preferência global do tablet. */
+    fun setSongLoop(path: String, volume: Int) {
+        val match = path.takeIf { it.isNotBlank() }?.let { wanted -> loopFiles.firstOrNull { it == wanted } }
+        if (path.isNotBlank() && match == null) toast("Loop da música não está no app: ${path.substringAfterLast('/')}")
+        stopLoop()
+        followingPlayback = false
+        songLoopPath = match
+        selectedLoopPath = match
+            ?: preferences.getString(selectedLoopKey, null)?.takeIf { it in loopFiles }
+            ?: loopFiles.firstOrNull()
+        if (match != null) loopVolume = volume.coerceIn(0, 100) / 100f
+        refreshContent()
+    }
+
+    /** Liga e desliga o loop da música junto com o player. */
+    fun followPlayback(playing: Boolean) {
+        if (playing == followingPlayback) return
+        followingPlayback = playing
+        if (songLoopPath == null) return
+        if (playing) playLoop() else stopLoop()
     }
 
     fun stopAll() {
@@ -477,7 +501,7 @@ class PadsLoopsScreen(context: Context) : LinearLayout(context) {
         }, LinearLayout.LayoutParams.MATCH_PARENT, context.dp(58f))
         val loopSeek = SeekBar(context).apply {
             max = 100
-            progress = 80
+            progress = (loopVolume * 100).toInt()
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(bar: SeekBar?, value: Int, fromUser: Boolean) { loopVolume = value / 100f; loopPlayer?.setVolume(loopVolume, loopVolume) }
                 override fun onStartTrackingTouch(bar: SeekBar?) = Unit
@@ -704,7 +728,7 @@ class PadsLoopsScreen(context: Context) : LinearLayout(context) {
     }
 
     private fun materializeAsset(path: String): String {
-        val target = java.io.File(context.cacheDir, "audio-cache/${path.substringAfterLast('/')}")
+        val target = java.io.File(context.cacheDir, "audio-cache/${path.replace('/', '_')}")
         if (!target.exists() || target.length() == 0L) {
             target.parentFile?.mkdirs()
             context.assets.open(path).use { input ->

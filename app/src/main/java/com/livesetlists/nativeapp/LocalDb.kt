@@ -4,9 +4,9 @@ import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
 
-class LocalDb(context: Context) : SQLiteOpenHelper(context, "live-setlists.sqlite3", null, 4) {
+class LocalDb(context: Context) : SQLiteOpenHelper(context, "live-setlists.sqlite3", null, 5) {
     override fun onCreate(db: SQLiteDatabase) {
-        db.execSQL("CREATE TABLE songs (id INTEGER PRIMARY KEY AUTOINCREMENT, file_path TEXT UNIQUE NOT NULL, title TEXT NOT NULL, artist TEXT DEFAULT '', duration_ms INTEGER DEFAULT 0, bpm INTEGER DEFAULT 120, original_key TEXT DEFAULT '', musical_key TEXT DEFAULT '', stage_notes TEXT DEFAULT '', sync_id TEXT DEFAULT '', local_metadata_modified INTEGER DEFAULT 0, local_sections_modified INTEGER DEFAULT 0, local_chords_modified INTEGER DEFAULT 0)")
+        db.execSQL("CREATE TABLE songs (id INTEGER PRIMARY KEY AUTOINCREMENT, file_path TEXT UNIQUE NOT NULL, title TEXT NOT NULL, artist TEXT DEFAULT '', duration_ms INTEGER DEFAULT 0, bpm INTEGER DEFAULT 120, original_key TEXT DEFAULT '', musical_key TEXT DEFAULT '', stage_notes TEXT DEFAULT '', sync_id TEXT DEFAULT '', local_metadata_modified INTEGER DEFAULT 0, local_sections_modified INTEGER DEFAULT 0, local_chords_modified INTEGER DEFAULT 0, loop_path TEXT DEFAULT '', loop_volume INTEGER DEFAULT 80)")
         db.execSQL("CREATE TABLE sections (id INTEGER PRIMARY KEY AUTOINCREMENT, song_id INTEGER NOT NULL, name TEXT NOT NULL, start_ms INTEGER NOT NULL, end_ms INTEGER)")
         db.execSQL("CREATE TABLE chords (id INTEGER PRIMARY KEY AUTOINCREMENT, song_id INTEGER NOT NULL, note TEXT NOT NULL, start_seconds REAL NOT NULL, end_seconds REAL NOT NULL, note_fmt TEXT DEFAULT '', tempo INTEGER)")
         db.execSQL("CREATE TABLE setlists (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT UNIQUE NOT NULL, notes TEXT DEFAULT '', sync_id TEXT DEFAULT '')")
@@ -24,6 +24,10 @@ class LocalDb(context: Context) : SQLiteOpenHelper(context, "live-setlists.sqlit
             runCatching { db.execSQL("ALTER TABLE chords ADD COLUMN tempo INTEGER") }
             runCatching { db.execSQL("ALTER TABLE setlists ADD COLUMN sync_id TEXT DEFAULT ''") }
             createSyncIndexes(db)
+        }
+        if (oldVersion < 5) {
+            runCatching { db.execSQL("ALTER TABLE songs ADD COLUMN loop_path TEXT DEFAULT ''") }
+            runCatching { db.execSQL("ALTER TABLE songs ADD COLUMN loop_volume INTEGER DEFAULT 80") }
         }
         if (oldVersion < 4) {
             runCatching { db.execSQL("ALTER TABLE songs ADD COLUMN local_metadata_modified INTEGER DEFAULT 0") }
@@ -60,7 +64,9 @@ class LocalDb(context: Context) : SQLiteOpenHelper(context, "live-setlists.sqlit
         syncId = c.getString(c.getColumnIndexOrThrow("sync_id")) ?: "",
         metadataModified = c.getInt(c.getColumnIndexOrThrow("local_metadata_modified")) != 0,
         sectionsModified = c.getInt(c.getColumnIndexOrThrow("local_sections_modified")) != 0,
-        chordsModified = c.getInt(c.getColumnIndexOrThrow("local_chords_modified")) != 0
+        chordsModified = c.getInt(c.getColumnIndexOrThrow("local_chords_modified")) != 0,
+        loopPath = c.getString(c.getColumnIndexOrThrow("loop_path")) ?: "",
+        loopVolume = c.getInt(c.getColumnIndexOrThrow("loop_volume"))
     )
 
     fun importSong(path: String, title: String = java.io.File(path).nameWithoutExtension, durationMs: Long = 0L): Long {
@@ -92,6 +98,10 @@ class LocalDb(context: Context) : SQLiteOpenHelper(context, "live-setlists.sqlit
             "UPDATE songs SET title=?,artist=?,bpm=?,original_key=?,musical_key=?,local_metadata_modified=1 WHERE id=?",
             arrayOf(title, artist, bpm, originalKey, musicalKey, id)
         )
+    }
+
+    fun setSongLoop(id: Long, path: String, volume: Int) {
+        writableDatabase.execSQL("UPDATE songs SET loop_path=?,loop_volume=? WHERE id=?", arrayOf(path, volume, id))
     }
 
     fun updateSongDuration(id: Long, durationMs: Long) {

@@ -13,7 +13,9 @@ data class Song(
     val syncId: String = "",
     val metadataModified: Boolean = false,
     val sectionsModified: Boolean = false,
-    val chordsModified: Boolean = false
+    val chordsModified: Boolean = false,
+    val loopPath: String = "",
+    val loopVolume: Int = 80
 ) {
     val hasLocalEdits: Boolean
         get() = metadataModified || sectionsModified || chordsModified
