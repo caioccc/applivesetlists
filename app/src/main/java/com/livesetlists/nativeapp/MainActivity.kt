@@ -2,31 +2,23 @@ package com.livesetlists.nativeapp
 
 import android.Manifest
 import android.app.AlertDialog
-import android.content.Intent
 import android.content.pm.PackageManager
-import android.content.res.ColorStateList
-import android.media.MediaMetadataRetriever
-import android.net.Uri
 import android.os.Bundle
-import android.os.Handler
-import android.os.Looper
-import android.provider.OpenableColumns
-import android.text.InputType
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
 import android.view.WindowManager
 import android.widget.Button
-import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import android.content.res.ColorStateList
+import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AppCompatActivity
 import androidx.appcompat.app.AppCompatDelegate
-import androidx.appcompat.widget.SwitchCompat
 import androidx.core.content.ContextCompat
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
 import androidx.core.view.ViewCompat
@@ -38,32 +30,17 @@ import androidx.work.NetworkType
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkInfo
 import androidx.work.WorkManager
-import androidx.work.workDataOf
-import com.google.android.material.bottomnavigation.BottomNavigationView
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
-import com.yausername.ffmpeg.FFmpeg
-import com.yausername.youtubedl_android.YoutubeDL
 import org.json.JSONObject
-import java.io.File
-import java.util.concurrent.Executors
 
+/** Duas telas: setlists sincronizadas e player de palco. */
 class MainActivity : AppCompatActivity() {
     private lateinit var db: LocalDb
-    private val executor = Executors.newFixedThreadPool(3)
-    private val main = Handler(Looper.getMainLooper())
-    private val tabs = mutableMapOf<String, LinearLayout>()
-    private lateinit var contentHost: FrameLayout
-    private lateinit var navigation: BottomNavigationView
-    private var liveScreen: LiveScreen? = null
-    private var markerEditor: MarkerEditorView? = null
-    private var syncingNavigation = false
-    private var currentTab = "Buscar"
-
-    private val importRequest = 4101
-    private val exportMarkersRequest = 4102
-    private val importMarkersRequest = 4103
-    private val notificationRequest = 4104
+    private lateinit var setlistsScreen: SetlistsScreen
+    private lateinit var liveScreen: LiveScreen
+    private lateinit var navigation: LinearLayout
+    private val navigationItems = mutableListOf<TextView>()
 
     private val scanLauncher = registerForActivityResult(ScanContract()) { result ->
         result.contents?.let { handlePairingPayload(it) }
@@ -73,526 +50,81 @@ class MainActivity : AppCompatActivity() {
         installSplashScreen()
         AppCompatDelegate.setDefaultNightMode(AppCompatDelegate.MODE_NIGHT_YES)
         super.onCreate(state)
-        currentTab = when (val savedTab = state?.getString(KEY_TAB)) {
-            "Biblioteca", "Marcadores", "Setlists", "Ao Vivo" -> savedTab
-            else -> "Buscar"
-        }
         db = LocalDb(this)
-        try {
-            YoutubeDL.getInstance().init(this)
-            FFmpeg.getInstance().init(this)
-        } catch (error: Exception) {
-            toast("Inicialização do downloader falhou: ${error.message}")
-        }
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         WindowCompat.setDecorFitsSystemWindows(window, false)
-        requestNotificationPermission()
-        showApp()
+        if (android.os.Build.VERSION.SDK_INT >= 33 &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 4104)
+        }
+        buildUi()
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                if (liveScreen.visibility == View.VISIBLE) showLive(false) else moveTaskToBack(true)
+            }
+        })
+        val lastSetlist = preferences().getLong(KEY_SETLIST, 0L)
+        if (lastSetlist > 0L) liveScreen.openSetlist(lastSetlist)
+        showLive(state?.getBoolean(KEY_LIVE) == true)
     }
 
-    private fun showApp() {
+    private fun preferences() = getSharedPreferences("player", MODE_PRIVATE)
+
+    private fun buildUi() {
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(Palette.BG)
         }
-        val header = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(16f), dp(8f), dp(16f), dp(6f))
-        }
-        val brandColumn = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        brandColumn.addView(TextView(this).apply {
-            text = "LIVE SETLISTS"
-            setTextColor(Palette.ACCENT)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f)
-            typeface = android.graphics.Typeface.DEFAULT_BOLD
-            letterSpacing = 0.12f
-            includeFontPadding = false
-        })
-        brandColumn.addView(TextView(this).apply {
-            text = "CONTROLE DE PALCO • MD"
-            setTextColor(Palette.MUTED)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 9f)
-            letterSpacing = 0.16f
-            includeFontPadding = false
-        })
-        header.addView(brandColumn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-        root.addView(header, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+        val host = FrameLayout(this)
+        setlistsScreen = SetlistsScreen(this, db, onSync = { showSyncDialog() }, onOpen = { openSetlist(it.id) })
+        liveScreen = LiveScreen(this, db, onExit = { showLive(false) })
+        host.addView(setlistsScreen, FrameLayout.LayoutParams(-1, -1))
+        host.addView(liveScreen, FrameLayout.LayoutParams(-1, -1))
+        root.addView(host, LinearLayout.LayoutParams(-1, 0, 1f))
 
-        contentHost = FrameLayout(this)
-        root.addView(contentHost, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
-
-        navigation = BottomNavigationView(this).apply {
-            inflateMenu(R.menu.bottom_nav)
-            setBackgroundColor(Palette.SURFACE)
-            itemIconTintList = stateList(Palette.ACCENT, Palette.MUTED)
-            itemTextColor = stateList(Palette.ACCENT, Palette.MUTED)
-            itemRippleColor = ColorStateList.valueOf(0x3300BFA5)
-            labelVisibilityMode = BottomNavigationView.LABEL_VISIBILITY_LABELED
-            isSaveEnabled = false
-            isSaveFromParentEnabled = false
+        navigation = LinearLayout(this).apply { setBackgroundColor(Palette.SURFACE) }
+        listOf("≡♫\nSetlists", "((•))\nAo Vivo").forEachIndexed { index, label ->
+            val item = text(label, 13f, bold = true).apply {
+                gravity = Gravity.CENTER
+                maxLines = 2
+                clickable(this) {
+                    if (index == 0) {
+                        showLive(false)
+                    } else {
+                        val last = preferences().getLong(KEY_SETLIST, 0L)
+                        openSetlist(if (last > 0L) last else db.setlists().firstOrNull()?.id ?: 0L)
+                    }
+                }
+            }
+            navigationItems += item
+            navigation.addView(item, LinearLayout.LayoutParams(0, dp(60f), 1f))
         }
-        val bottomBar = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            setBackgroundColor(Palette.SURFACE)
-        }
-        bottomBar.addView(navigation, LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
-        root.addView(bottomBar, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
-
+        root.addView(navigation)
         setContentView(root)
         ViewCompat.setOnApplyWindowInsetsListener(root) { view, insets ->
             val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
-            view.setPadding(0, bars.top, 0, bars.bottom)
+            view.setPadding(bars.left, bars.top, bars.right, bars.bottom)
             insets
         }
-
-        val names = listOf("Buscar", "Biblioteca", "Marcadores", "Setlists", "Ao Vivo")
-        names.forEach { name ->
-            val panel = LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
-                setPadding(dp(16f), dp(12f), dp(16f), dp(12f))
-            }
-            tabs[name] = panel
-            contentHost.addView(panel, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
-        }
-        buildSearch(tabs.getValue("Buscar"))
-        buildLibrary(tabs.getValue("Biblioteca"))
-        buildMarkers(tabs.getValue("Marcadores"))
-        buildSetlists(tabs.getValue("Setlists"))
-
-        val livePanel = tabs.getValue("Ao Vivo")
-        livePanel.setPadding(0, 0, 0, 0)
-        val screen = LiveScreen(this, db)
-        liveScreen = screen
-        livePanel.addView(screen, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.MATCH_PARENT))
-        navigation.setOnItemSelectedListener { item ->
-            val name = when (item.itemId) {
-                R.id.nav_search -> "Buscar"
-                R.id.nav_library -> "Biblioteca"
-                R.id.nav_markers -> "Marcadores"
-                R.id.nav_setlists -> "Setlists"
-                else -> "Ao Vivo"
-            }
-            if (!syncingNavigation) selectTab(name)
-            true
-        }
-        selectTab(currentTab)
     }
 
-    private fun selectTab(name: String) {
-        if (currentTab == "Marcadores" && name != "Marcadores") markerEditor?.stopPlayback()
-        currentTab = name
-        tabs.forEach { (key, view) -> view.visibility = if (key == name) View.VISIBLE else View.GONE }
-        when (name) {
-            "Biblioteca" -> buildLibrary(tabs.getValue(name))
-            "Marcadores" -> buildMarkers(tabs.getValue(name))
-            "Setlists" -> buildSetlists(tabs.getValue(name))
-            "Ao Vivo" -> liveScreen?.refresh()
-        }
-        val id = when (name) {
-            "Buscar" -> R.id.nav_search
-            "Biblioteca" -> R.id.nav_library
-            "Marcadores" -> R.id.nav_markers
-            "Setlists" -> R.id.nav_setlists
-            else -> R.id.nav_live
-        }
-        if (navigation.selectedItemId != id) {
-            syncingNavigation = true
-            navigation.selectedItemId = id
-            syncingNavigation = false
-        }
-    }
-
-    private fun buildSearch(panel: LinearLayout) {
-        panel.removeAllViews()
-        panel.addView(sectionTitle("Buscar músicas"))
-        val query = EditText(this).apply {
-            hint = "Artista ou música"
-            setSingleLine(true)
-            setTextColor(Palette.TEXT)
-            setHintTextColor(Palette.MUTED)
-        }
-        val results = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        val button = accentButton("Buscar 50 resultados") {
-            if (query.text.length < 2) return@accentButton
-            it.isEnabled = false
-            executor.execute {
-                try {
-                    val found = YouTubeSearch().search(query.text.toString())
-                    main.post { renderSearchResults(results, found); it.isEnabled = true }
-                } catch (error: Exception) {
-                    main.post { it.isEnabled = true; toast("Busca falhou: ${error.message}") }
-                }
-            }
-        }
-        panel.addView(query)
-        panel.addView(button)
-        panel.addView(ScrollView(this).apply { addView(results) }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
-    }
-
-    private fun renderSearchResults(container: LinearLayout, items: List<SearchItem>) {
-        container.removeAllViews()
-        val selected = mutableSetOf<SearchItem>()
-        items.forEach { item ->
-            val row = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                setPadding(dp(8f), dp(7f), dp(8f), dp(7f))
-                background = rounded(Palette.SURFACE, 12f, Palette.BORDER, 1f)
-            }
-            val check = CheckBox(this).apply {
-                buttonTintList = stateList(Palette.ACCENT, Palette.MUTED)
-                setOnCheckedChangeListener { _, checked -> if (checked) selected.add(item) else selected.remove(item) }
-            }
-            val info = TextView(this).apply {
-                text = "${item.title}\n${item.channel}  ${item.duration?.let { formatMs(it * 1000L) } ?: "--:--"}"
-                setTextColor(Palette.TEXT)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
-            }
-            row.addView(check)
-            row.addView(info, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-            container.addView(row, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
-                bottomMargin = dp(6f)
-            })
-        }
-        val download = accentButton("Baixar selecionados") { button ->
-            if (selected.isEmpty()) return@accentButton
-            button.isEnabled = false
-            enqueueNativeDownload(selected.toList(), button)
-        }
-        container.addView(download, 0)
-    }
-
-    private fun enqueueNativeDownload(items: List<SearchItem>, button: Button) {
-        val request = OneTimeWorkRequestBuilder<DownloadWorker>()
-            .setConstraints(DownloadWorker.constraints())
-            .setInputData(workDataOf(DownloadWorker.KEY_ITEMS to DownloadWorker.encodeItems(items)))
-            .build()
-        val manager = WorkManager.getInstance(this)
-        manager.enqueue(request)
-        manager.getWorkInfoByIdLiveData(request.id).observe(this) { info ->
-            when (info?.state) {
-                WorkInfo.State.ENQUEUED, WorkInfo.State.RUNNING -> {
-                    val completed = info.progress.getInt(DownloadWorker.KEY_COMPLETED, 0)
-                    val total = info.progress.getInt(DownloadWorker.KEY_TOTAL, items.size)
-                    button.text = "Download: $completed/$total"
-                }
-                WorkInfo.State.SUCCEEDED -> {
-                    importDownloadedItems(items)
-                    button.text = "Baixar selecionados"
-                    button.isEnabled = true
-                    toast("Músicas adicionadas à biblioteca")
-                    liveScreen?.refresh()
-                }
-                WorkInfo.State.FAILED, WorkInfo.State.CANCELLED -> {
-                    button.text = "Baixar selecionados"
-                    button.isEnabled = true
-                    toast(info.outputData.getString(DownloadWorker.KEY_ERROR) ?: "Download não concluído.")
-                }
-                else -> Unit
-            }
-        }
-    }
-
-    private fun importDownloadedItems(items: List<SearchItem>) {
-        val directory = File(getExternalFilesDir(null), "music")
-        items.forEach { item ->
-            directory.listFiles()
-                ?.filter { it.isFile && it.name.contains("[${item.id}]") && it.extension.equals("mp3", true) }
-                ?.maxByOrNull { it.lastModified() }
-                ?.let { db.importSong(it.absolutePath, item.title, item.duration?.times(1000L) ?: durationOf(it.absolutePath)) }
-        }
-    }
-
-    private fun buildLibrary(panel: LinearLayout) {
-        panel.removeAllViews()
-        panel.addView(sectionTitle("Biblioteca local"))
-        val actions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        actions.addView(actionButton("Importar MP3") {
-            startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
-                type = "audio/*"
-                putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
-                addCategory(Intent.CATEGORY_OPENABLE)
-            }, importRequest)
-        }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-        actions.addView(actionButton("Exportar JSON") {
-            startActivityForResult(Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
-                type = "application/json"
-                putExtra(Intent.EXTRA_TITLE, "live-setlists-markers.json")
-                addCategory(Intent.CATEGORY_OPENABLE)
-            }, exportMarkersRequest)
-        }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginStart = dp(8f) })
-        actions.addView(actionButton("Importar JSON") {
-            startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
-                type = "application/json"
-                addCategory(Intent.CATEGORY_OPENABLE)
-            }, importMarkersRequest)
-        }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginStart = dp(8f) })
-        panel.addView(actions)
-        panel.addView(accentButton("Sincronizar com desktop") { showSyncDialog() })
-        val pairing = SyncPrefs.load(this)
-        panel.addView(
-            hint(
-                if (pairing == null) "Conecte ao mesmo Wi-Fi do desktop e escaneie o QR code."
-                else "Pareado com ${pairing.desktop.ifBlank { "desktop" }} • edições locais são preservadas no sync."
-            )
-        )
-
-        val header = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(10f), 0, dp(10f), dp(4f))
-        }
-        header.addView(libraryColumnLabel("Música", Gravity.START), LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 2.2f))
-        header.addView(libraryColumnLabel("Tom original", Gravity.CENTER), LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-        header.addView(libraryColumnLabel("Tom customizado", Gravity.CENTER), LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-        panel.addView(header)
-
-        val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        val songs = db.songs()
-        if (songs.isEmpty()) {
-            list.addView(hint("Baixe ou importe uma música para começar."))
-        }
-        songs.forEach { song ->
-            val card = LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
-                setPadding(dp(10f), dp(9f), dp(10f), dp(9f))
-                background = rounded(Palette.SURFACE, 14f, Palette.BORDER, 1f)
-            }
-            val columns = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-            }
-            val info = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-            info.addView(TextView(this).apply {
-                text = song.title
-                setTextColor(Palette.TEXT)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
-                typeface = android.graphics.Typeface.DEFAULT_BOLD
-                maxLines = 1
-                ellipsize = android.text.TextUtils.TruncateAt.END
-            })
-            info.addView(TextView(this).apply {
-                text = "${song.artist.ifBlank { "Artista não informado" }}  •  ${song.bpm} BPM"
-                setTextColor(Palette.MUTED)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-                maxLines = 1
-                ellipsize = android.text.TextUtils.TruncateAt.END
-            })
-            if (song.hasLocalEdits) {
-                info.addView(TextView(this).apply {
-                    text = "Edições locais preservadas"
-                    setTextColor(Palette.GOLD)
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
-                    typeface = android.graphics.Typeface.DEFAULT_BOLD
-                })
-            }
-            columns.addView(info, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 2.2f))
-            columns.addView(
-                libraryKeyValue(song.originalKey.ifBlank { "—" }, accent = false),
-                LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-            )
-            columns.addView(
-                libraryKeyValue(song.musicalKey.ifBlank { "—" }, accent = true),
-                LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-            )
-            card.addView(columns, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
-
-            val rowActions = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.END or Gravity.CENTER_VERTICAL
-            }
-            if (song.syncId.isBlank()) {
-                rowActions.addView(actionButton("Editar") { editSong(song) })
-            } else {
-                rowActions.addView(TextView(this).apply {
-                    text = "Sincronizada"
-                    setTextColor(Palette.ACCENT)
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-                    setPadding(dp(8f), 0, dp(8f), 0)
-                })
-            }
-            rowActions.addView(actionButton("Palco") {
-                liveScreen?.selectSongById(song.id)
-                selectTab("Ao Vivo")
-            }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
-                marginStart = dp(8f)
-            })
-            card.addView(rowActions, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
-                topMargin = dp(6f)
-            })
-            list.addView(card, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
-                bottomMargin = dp(7f)
-            })
-        }
-        panel.addView(ScrollView(this).apply { addView(list) }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
-    }
-
-    private fun editSong(song: Song) {
-        if (song.syncId.isNotBlank()) {
-            toast("Música sincronizada. Edite no desktop.")
-            return
-        }
-        val layout = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(20f), dp(4f), dp(20f), dp(4f))
-        }
-        val title = EditText(this).apply { setText(song.title); hint = "Título"; setTextColor(Palette.TEXT) }
-        val artist = EditText(this).apply { setText(song.artist); hint = "Artista"; setTextColor(Palette.TEXT) }
-        val bpm = EditText(this).apply { setText(song.bpm.toString()); hint = "BPM"; inputType = InputType.TYPE_CLASS_NUMBER; setTextColor(Palette.TEXT) }
-        val key = EditText(this).apply { setText(song.musicalKey); hint = "Tom"; setTextColor(Palette.TEXT) }
-        val notes = EditText(this).apply {
-            setText(song.stageNotes)
-            hint = "Notas de palco (ex: entrada com toda banda)"
-            setTextColor(Palette.GOLD)
-            minLines = 2
-            gravity = Gravity.TOP
-        }
-        listOf(title, artist, bpm, key, notes).forEach { layout.addView(it) }
-        AlertDialog.Builder(this).setTitle("Editar música").setView(layout).setPositiveButton("Salvar") { _, _ ->
-            db.updateSong(
-                song.id,
-                title.text.toString(),
-                artist.text.toString(),
-                bpm.text.toString().toIntOrNull() ?: 120,
-                key.text.toString(),
-                notes.text.toString()
-            )
-            buildLibrary(tabs.getValue("Biblioteca"))
-            liveScreen?.refresh()
-        }.setNegativeButton("Cancelar", null).show()
-    }
-
-    private fun buildMarkers(panel: LinearLayout) {
-        val editor = markerEditor ?: MarkerEditorView(this, db).also { created ->
-            created.onChanged = {
-                buildLibrary(tabs.getValue("Biblioteca"))
-                liveScreen?.refresh()
-            }
-            markerEditor = created
-        }
-        if (editor.parent == null) {
-            panel.addView(editor, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.MATCH_PARENT))
-        }
-        editor.refresh()
-    }
-
-    private fun refreshMarkers() {
-        markerEditor?.refresh()
-        liveScreen?.refresh()
-    }
-
-    private fun buildSetlists(panel: LinearLayout) {
-        panel.removeAllViews()
-        panel.addView(sectionTitle("Setlists"))
-        panel.addView(accentButton("Criar setlist") {
-            val input = EditText(this).apply { hint = "Nome do repertório"; setTextColor(Palette.TEXT) }
-            AlertDialog.Builder(this).setTitle("Nova setlist").setView(input).setPositiveButton("Criar") { _, _ ->
-                db.createSetlist(input.text.toString().ifBlank { "Novo repertório" })
-                buildSetlists(panel)
-                liveScreen?.refresh()
-            }.setNegativeButton("Cancelar", null).show()
-        })
-        val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        val setlists = db.setlists()
-        if (setlists.isEmpty()) list.addView(hint("Crie um repertório e escolha as músicas da apresentação."))
-        setlists.forEach { setlist ->
-            val row = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                setPadding(dp(10f), dp(9f), dp(10f), dp(9f))
-                background = rounded(Palette.SURFACE, 14f, Palette.BORDER, 1f)
-            }
-            val info = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-            info.addView(TextView(this).apply {
-                text = setlist.name
-                setTextColor(Palette.TEXT)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
-                typeface = android.graphics.Typeface.DEFAULT_BOLD
-            })
-            info.addView(TextView(this).apply {
-                text = "${db.setlistSongs(setlist.id).size} músicas  •  ${formatMs(db.setlistDurationMs(setlist.id))}"
-                setTextColor(Palette.MUTED)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-            })
-            row.addView(info, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-            row.addView(accentButton("Ao Vivo") { openSetlistLive(setlist) })
-            if (setlist.syncId.isBlank()) {
-                row.addView(actionButton("Notas") { editSetlistNotes(setlist) })
-                row.addView(actionButton("Abrir") { editSetlist(setlist) })
-                row.addView(actionButton("Excluir") {
-                    db.deleteSetlist(setlist.id)
-                    buildSetlists(panel)
-                    liveScreen?.refresh()
-                })
-            } else {
-                row.addView(actionButton("Ver") { viewSetlist(setlist) })
-                row.addView(TextView(this).apply {
-                    text = "Sincronizada"
-                    setTextColor(Palette.ACCENT)
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-                    setPadding(dp(8f), 0, 0, 0)
-                })
-            }
-            list.addView(row, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
-                bottomMargin = dp(7f)
-            })
-        }
-        panel.addView(ScrollView(this).apply { addView(list) }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
-    }
-
-    private fun openSetlistLive(setlist: Setlist) {
-        if (liveScreen?.openSetlist(setlist.id) == true) {
-            selectTab("Ao Vivo")
+    private fun openSetlist(id: Long) {
+        if (id > 0L && liveScreen.openSetlist(id)) {
+            preferences().edit().putLong(KEY_SETLIST, id).apply()
+            showLive(true)
         } else {
-            toast("Adicione músicas a esta setlist.")
+            toast("Sincronize uma setlist com músicas para abrir o player.")
         }
     }
 
-    private fun viewSetlist(setlist: Setlist) {
-        val names = db.setlistSongs(setlist.id).map { "• ${it.title}" }
-        AlertDialog.Builder(this)
-            .setTitle(setlist.name)
-            .setMessage(if (names.isEmpty()) "Nenhuma música." else names.joinToString("\n"))
-            .setPositiveButton("Fechar", null)
-            .show()
-    }
-
-    private fun editSetlistNotes(setlist: Setlist) {
-        if (setlist.syncId.isNotBlank()) {
-            toast("Setlist sincronizada. Edite no desktop.")
-            return
+    private fun showLive(live: Boolean) {
+        liveScreen.visibility = if (live) View.VISIBLE else View.GONE
+        setlistsScreen.visibility = if (live) View.GONE else View.VISIBLE
+        navigation.visibility = if (live) View.GONE else View.VISIBLE
+        navigationItems.forEachIndexed { index, item ->
+            item.setTextColor(if ((index == 1) == live) Palette.ACCENT else Palette.MUTED)
         }
-        val input = EditText(this).apply {
-            setText(setlist.notes)
-            hint = "Notas gerais do repertório"
-            setTextColor(Palette.GOLD)
-            minLines = 2
-            gravity = Gravity.TOP
-        }
-        AlertDialog.Builder(this).setTitle(setlist.name).setView(input).setPositiveButton("Salvar") { _, _ ->
-            db.updateSetlistNotes(setlist.id, input.text.toString())
-            liveScreen?.refresh()
-        }.setNegativeButton("Cancelar", null).show()
-    }
-
-    private fun editSetlist(setlist: Setlist) {
-        if (setlist.syncId.isNotBlank()) {
-            toast("Setlist sincronizada. Edite no desktop.")
-            return
-        }
-        val songs = db.songs()
-        val selected = BooleanArray(songs.size) { song -> db.setlistSongs(setlist.id).any { it.id == songs[song].id } }
-        AlertDialog.Builder(this).setTitle(setlist.name)
-            .setMultiChoiceItems(songs.map { it.title }.toTypedArray(), selected) { _, which, checked -> selected[which] = checked }
-            .setPositiveButton("Salvar") { _, _ ->
-                songs.forEachIndexed { index, song ->
-                    if (selected[index]) db.addToSetlist(setlist.id, song.id) else db.removeFromSetlist(setlist.id, song.id)
-                }
-                toast("Setlist atualizada")
-                buildSetlists(tabs.getValue("Setlists"))
-                liveScreen?.refresh()
-            }.setNegativeButton("Cancelar", null).show()
     }
 
     private fun showSyncDialog() {
@@ -655,7 +187,7 @@ class MainActivity : AppCompatActivity() {
             .setNeutralButton("Desvincular") { _, _ ->
                 SyncPrefs.clear(this)
                 toast("Pareamento removido")
-                buildLibrary(tabs.getValue("Biblioteca"))
+                setlistsScreen.refresh()
             }
             .setNegativeButton("Fechar", null)
             .create()
@@ -692,7 +224,6 @@ class MainActivity : AppCompatActivity() {
             val desktopId = payload.optString("id", "")
             SyncPrefs.save(this, url, token, desktop, desktopId)
             toast("Pareado com $desktop")
-            buildLibrary(tabs.getValue("Biblioteca"))
             showSyncDialog()
         } catch (error: Exception) {
             toast("QR code inválido: ${error.message}")
@@ -715,24 +246,22 @@ class MainActivity : AppCompatActivity() {
         val manager = WorkManager.getInstance(this)
         manager.enqueueUniqueWork(SYNC_WORK, ExistingWorkPolicy.REPLACE, request)
         toast("Sincronização iniciada. Acompanhe a notificação.")
+        setlistsScreen.refresh(syncing = true)
         manager.getWorkInfoByIdLiveData(request.id).observe(this) { info ->
             when (info?.state) {
                 WorkInfo.State.SUCCEEDED -> {
                     val songs = info.outputData.getInt(SyncWorker.KEY_SONGS, 0)
                     val setlists = info.outputData.getInt(SyncWorker.KEY_SETLISTS, 0)
                     val downloads = info.outputData.getInt(SyncWorker.KEY_DOWNLOADS, 0)
-                    val skipped = info.outputData.getInt(SyncWorker.KEY_SKIPPED, 0)
-                    val preserved = info.outputData.getInt(SyncWorker.KEY_PRESERVED, 0)
-                    buildLibrary(tabs.getValue("Biblioteca"))
-                    buildMarkers(tabs.getValue("Marcadores"))
-                    buildSetlists(tabs.getValue("Setlists"))
-                    liveScreen?.refresh()
-                    val extra = if (skipped > 0) " • $skipped sem áudio" else ""
-                    val localEdits = if (preserved > 0) " • $preserved com edições locais preservadas" else ""
-                    toast("Sincronizado: $songs músicas, $setlists setlists, $downloads downloads$extra$localEdits")
+                    val withoutAudio = info.outputData.getInt(SyncWorker.KEY_WITHOUT_AUDIO, 0)
+                    setlistsScreen.refresh()
+                    liveScreen.refresh()
+                    val extra = if (withoutAudio > 0) " • $withoutAudio sem MP3" else ""
+                    toast("Sincronizado: $songs músicas, $setlists setlists, $downloads downloads$extra")
                 }
                 WorkInfo.State.FAILED -> {
                     val error = info.outputData.getString(SyncWorker.KEY_ERROR) ?: "erro desconhecido"
+                    setlistsScreen.refresh()
                     toast("Falha na sincronização: $error")
                 }
                 else -> Unit
@@ -745,172 +274,36 @@ class MainActivity : AppCompatActivity() {
         return java.text.SimpleDateFormat("dd/MM/yyyy HH:mm", java.util.Locale.getDefault()).format(java.util.Date(value))
     }
 
-    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
-        super.onActivityResult(requestCode, resultCode, data)
-        if (resultCode != RESULT_OK || data == null) return
-        if (requestCode == exportMarkersRequest) {
-            executor.execute {
-                try {
-                    val json = MarkerTransfer.export(this, db)
-                    contentResolver.openOutputStream(data.data!!)?.use { it.write(json.toByteArray()) }
-                    main.post { toast("Marcadores exportados") }
-                } catch (error: Exception) {
-                    main.post { toast("Falha ao exportar: ${error.message}") }
-                }
-            }
-            return
-        }
-        if (requestCode == importMarkersRequest) {
-            executor.execute {
-                try {
-                    val json = contentResolver.openInputStream(data.data!!)?.bufferedReader()?.use { it.readText() }
-                        ?: throw IllegalStateException("Não foi possível ler o arquivo.")
-                    val count = MarkerTransfer.import(this, db, json)
-                    main.post {
-                        buildLibrary(tabs.getValue("Biblioteca"))
-                        buildMarkers(tabs.getValue("Marcadores"))
-                        liveScreen?.refresh()
-                        toast("$count música(s) atualizada(s)")
-                    }
-                } catch (error: Exception) {
-                    main.post { toast("Falha ao importar: ${error.message}") }
-                }
-            }
-            return
-        }
-        if (requestCode == importRequest) {
-            val uris = mutableListOf<Uri>()
-            data.data?.let { uris.add(it) }
-            data.clipData?.let { clip -> for (index in 0 until clip.itemCount) uris.add(clip.getItemAt(index).uri) }
-            val directory = File(getExternalFilesDir(null), "music").apply { mkdirs() }
-            uris.distinct().forEach { uri ->
-                executor.execute {
-                    try {
-                        val name = queryDisplayName(uri) ?: "import-${System.currentTimeMillis()}.mp3"
-                        val target = File(directory, name)
-                        contentResolver.openInputStream(uri)?.use { input -> target.outputStream().use { input.copyTo(it) } }
-                        db.importSong(target.absolutePath, durationMs = durationOf(target.absolutePath))
-                        main.post {
-                            buildLibrary(tabs.getValue("Biblioteca"))
-                            liveScreen?.refresh()
-                            toast("Importado: $name")
-                        }
-                    } catch (error: Exception) {
-                        main.post { toast("Falha ao importar: ${error.message}") }
-                    }
-                }
-            }
-        }
-    }
-
-    private fun durationOf(path: String): Long {
-        val retriever = MediaMetadataRetriever()
-        return try {
-            retriever.setDataSource(path)
-            retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
-        } catch (error: Exception) {
-            0L
-        } finally {
-            runCatching { retriever.release() }
-        }
-    }
-
-    private fun queryDisplayName(uri: Uri): String? {
-        contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
-            if (cursor.moveToFirst()) return cursor.getString(0)
-        }
-        return null
-    }
-
-    private fun requestNotificationPermission() {
-        if (android.os.Build.VERSION.SDK_INT >= 33 &&
-            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
-        ) {
-            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), notificationRequest)
-        }
-    }
-
-    private fun sectionTitle(text: String): TextView = TextView(this).apply {
-        this.text = text
-        setTextColor(Palette.TEXT)
-        setTextSize(TypedValue.COMPLEX_UNIT_SP, 22f)
-        typeface = android.graphics.Typeface.DEFAULT_BOLD
-        setPadding(0, dp(2f), 0, dp(8f))
-    }
-
-    private fun hint(text: String): TextView = TextView(this).apply {
-        this.text = text
-        setTextColor(Palette.MUTED)
-        setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-        setPadding(0, dp(10f), 0, dp(10f))
-    }
-
-    private fun libraryColumnLabel(text: String, gravity: Int): TextView = TextView(this).apply {
-        this.text = text
-        this.gravity = gravity
-        setTextColor(Palette.MUTED)
-        setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
-        typeface = android.graphics.Typeface.DEFAULT_BOLD
-        letterSpacing = 0.08f
-        maxLines = 1
-        ellipsize = android.text.TextUtils.TruncateAt.END
-    }
-
-    private fun libraryKeyValue(text: String, accent: Boolean): TextView = TextView(this).apply {
-        this.text = text
-        gravity = Gravity.CENTER
-        setTextColor(if (accent) Palette.ACCENT else Palette.TEXT)
-        setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
-        typeface = android.graphics.Typeface.DEFAULT_BOLD
-        maxLines = 1
-        ellipsize = android.text.TextUtils.TruncateAt.END
-    }
-
     private fun actionButton(text: String, action: (Button) -> Unit): Button = Button(this).apply {
         this.text = text
         isAllCaps = false
-        setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
         setTextColor(Palette.TEXT)
         backgroundTintList = ColorStateList.valueOf(Palette.SURFACE_SOFT)
-        minHeight = 0
-        minWidth = 0
-        setPadding(dp(10f), dp(6f), dp(10f), dp(6f))
         setOnClickListener { action(this) }
     }
 
     private fun accentButton(text: String, action: (Button) -> Unit): Button = actionButton(text, action).apply {
         setTextColor(Palette.BG)
-        typeface = android.graphics.Typeface.DEFAULT_BOLD
         backgroundTintList = ColorStateList.valueOf(Palette.ACCENT)
-        setPadding(dp(14f), dp(9f), dp(14f), dp(9f))
     }
 
     private fun toast(message: String) = Toast.makeText(this, message, Toast.LENGTH_LONG).show()
 
-    override fun onPostCreate(savedInstanceState: Bundle?) {
-        super.onPostCreate(savedInstanceState)
-        selectTab(currentTab)
-    }
-
     override fun onSaveInstanceState(outState: Bundle) {
-        outState.putString(KEY_TAB, currentTab)
+        outState.putBoolean(KEY_LIVE, liveScreen.visibility == View.VISIBLE)
         super.onSaveInstanceState(outState)
     }
 
-    override fun onPause() {
-        markerEditor?.stopPlayback()
-        super.onPause()
-    }
-
     override fun onDestroy() {
-        markerEditor?.stopPlayback()
-        executor.shutdownNow()
+        liveScreen.release()
         db.close()
         super.onDestroy()
     }
 
     companion object {
-        private const val KEY_TAB = "selected_tab"
+        private const val KEY_LIVE = "showing_live"
+        private const val KEY_SETLIST = "setlist_id"
         private const val SYNC_WORK = "library-sync"
     }
 }

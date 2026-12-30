@@ -25,8 +25,8 @@ class SyncClient(private val baseUrl: String, private val token: String) {
         }
     }
 
-    fun downloadAudio(
-        syncId: String,
+    fun download(
+        path: String,
         target: File,
         expectedSize: Long,
         expectedSha256: String,
@@ -43,8 +43,7 @@ class SyncClient(private val baseUrl: String, private val token: String) {
             verifyAndInstall(part, target, expectedSize, expectedSha256)
             return
         }
-        val encoded = URLEncoder.encode(syncId, Charsets.UTF_8.name())
-        val connection = open("/api/sync/audio/$encoded")
+        val connection = open(path)
         try {
             if (existing > 0) connection.setRequestProperty("Range", "bytes=$existing-")
             val code = connection.responseCode
@@ -85,7 +84,7 @@ class SyncClient(private val baseUrl: String, private val token: String) {
             val actual = sha256(part)
             if (!actual.equals(expectedSha256, ignoreCase = true)) {
                 part.delete()
-                throw IllegalStateException("O áudio baixado não confere com o arquivo do desktop.")
+                throw IllegalStateException("O arquivo baixado não confere com o do desktop.")
             }
         }
         if (target.isFile) target.delete()
@@ -100,7 +99,7 @@ class SyncClient(private val baseUrl: String, private val token: String) {
         connection.connectTimeout = 15_000
         connection.readTimeout = 60_000
         connection.setRequestProperty("X-Sync-Token", token)
-        connection.setRequestProperty("Accept", "application/json, audio/mpeg")
+        connection.setRequestProperty("Accept", "*/*")
         connection.setRequestProperty("Connection", "close")
         return connection
     }
@@ -114,6 +113,8 @@ class SyncClient(private val baseUrl: String, private val token: String) {
     }
 
     companion object {
+        fun encode(value: String): String = URLEncoder.encode(value, Charsets.UTF_8.name())
+
         fun sha256(file: File): String {
             val digest = MessageDigest.getInstance("SHA-256")
             file.inputStream().use { input ->

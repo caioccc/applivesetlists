@@ -9,15 +9,15 @@ import android.view.View
 import android.widget.TextView
 
 object Palette {
-    const val BG = 0xFF070B14.toInt()
-    const val SURFACE = 0xFF101827.toInt()
-    const val SURFACE_RAISED = 0xFF182235.toInt()
-    const val SURFACE_SOFT = 0xFF1F2A3D.toInt()
-    const val BORDER = 0xFF26344B.toInt()
+    const val BG = 0xFF141519.toInt()
+    const val SURFACE = 0xFF1C1E23.toInt()
+    const val SURFACE_RAISED = 0xFF24272E.toInt()
+    const val SURFACE_SOFT = 0xFF2E323B.toInt()
+    const val BORDER = 0xFF363B45.toInt()
     const val TEXT = 0xFFF8FAFC.toInt()
     const val TEXT_DIM = 0xFFB6C2D4.toInt()
     const val MUTED = 0xFF7C8CA3.toInt()
-    const val ACCENT = 0xFF00BFA5.toInt()
+    const val ACCENT = 0xFF00E0B8.toInt()
     const val ACCENT_DARK = 0xFF00796B.toInt()
     const val GOLD = 0xFFFBBF24.toInt()
     const val DANGER = 0xFFEF4444.toInt()
