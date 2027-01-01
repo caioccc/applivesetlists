@@ -24,6 +24,7 @@ import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import androidx.work.Constraints
 import androidx.work.ExistingWorkPolicy
 import androidx.work.NetworkType
@@ -40,7 +41,9 @@ class MainActivity : AppCompatActivity() {
     private lateinit var setlistsScreen: SetlistsScreen
     private lateinit var liveScreen: LiveScreen
     private lateinit var navigation: LinearLayout
+    private lateinit var rootView: LinearLayout
     private val navigationItems = mutableListOf<TextView>()
+    private var immersive = false
 
     private val scanLauncher = registerForActivityResult(ScanContract()) { result ->
         result.contents?.let { handlePairingPayload(it) }
@@ -101,10 +104,17 @@ class MainActivity : AppCompatActivity() {
             navigation.addView(item, LinearLayout.LayoutParams(0, dp(60f), 1f))
         }
         root.addView(navigation)
+        rootView = root
         setContentView(root)
         ViewCompat.setOnApplyWindowInsetsListener(root) { view, insets ->
-            val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
-            view.setPadding(bars.left, bars.top, bars.right, bars.bottom)
+            if (immersive) {
+                view.setPadding(0, 0, 0, 0)
+            } else {
+                val bars = insets.getInsets(
+                    WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
+                )
+                view.setPadding(bars.left, bars.top, bars.right, bars.bottom)
+            }
             insets
         }
     }
@@ -125,6 +135,30 @@ class MainActivity : AppCompatActivity() {
         navigationItems.forEachIndexed { index, item ->
             item.setTextColor(if ((index == 1) == live) Palette.ACCENT else Palette.MUTED)
         }
+        applyImmersive(live)
+    }
+
+    /** No Player de Palco esconde status, navegação e taskbar; um deslize na borda mostra por instantes. */
+    private fun applyImmersive(enabled: Boolean) {
+        val changed = immersive != enabled
+        immersive = enabled
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        val controller = WindowCompat.getInsetsController(window, window.decorView)
+        controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        if (enabled) controller.hide(WindowInsetsCompat.Type.systemBars())
+        else controller.show(WindowInsetsCompat.Type.systemBars())
+        if (changed && ::rootView.isInitialized) ViewCompat.requestApplyInsets(rootView)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (::liveScreen.isInitialized) applyImmersive(liveScreen.visibility == View.VISIBLE)
+    }
+
+    // Diálogos e troca de apps podem trazer as barras de volta; ao recuperar o foco elas voltam a sumir.
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus && ::liveScreen.isInitialized) applyImmersive(liveScreen.visibility == View.VISIBLE)
     }
 
     private fun showSyncDialog() {

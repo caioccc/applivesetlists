@@ -30,6 +30,9 @@ class LiveAudioService : Service() {
     interface Listener {
         fun onPlaybackChanged(playing: Boolean) {}
         fun onError(message: String) {}
+        /** Tempo do compasso 4/4 de 0 (tempo 1) a 3; -1 apaga o indicador. */
+        fun onBeat(beat: Int) {}
+        fun onStageStateChanged() {}
     }
 
     private val binder = LocalBinder()
@@ -47,7 +50,13 @@ class LiveAudioService : Service() {
         private set
     var padKey = "C"
         private set
-    var loopSection = false
+    /** Seção travada em loop; -1 = nenhuma. */
+    var loopIndex = -1
+        private set
+    /** True quando FX e pads estão no fade de emergência (ou voltando por ele). */
+    var faded = false
+        private set
+    var globalMix = false
         private set
 
     private var sections: List<Section> = emptyList()
@@ -60,11 +69,14 @@ class LiveAudioService : Service() {
     private var soundPool: SoundPool? = null
     private var clickId = 0
     private var nextBeatAt = 0L
+    private var beatCount = 0
 
     private var virtualOffset = 0L
     private var virtualStartedAt = 0L
     private var pendingSeek = -1L
-    private var anchorSection = 0
+    private var ramp = 1f // multiplicador do fade de emergência sobre FX e pads
+    private var fadeLastTick = 0L
+    private var factoryPreset = ""
 
     private var foregroundStarted = false
     private var wakeLock: PowerManager.WakeLock? = null
@@ -72,9 +84,12 @@ class LiveAudioService : Service() {
     override fun onCreate() {
         super.onCreate()
         createChannel()
-        MixerState.ALL.filter { it != MixerState.LOOP }.forEach { channel ->
+        globalMix = preferences.getBoolean(KEY_GLOBAL, false)
+        MixerState.ALL.forEach { channel ->
             mixer.volume[channel] = preferences.getInt("${channel}_level", mixer.volume.getValue(channel))
+            mixer.pan[channel] = preferences.getInt("${channel}_pan", 0)
         }
+        factoryPreset = mixer.encode()
         soundPool = SoundPool.Builder()
             .setMaxStreams(4)
             .setAudioAttributes(
@@ -113,7 +128,11 @@ class LiveAudioService : Service() {
         bpm = newSong.bpm.takeIf { it > 0 }?.coerceIn(20, 300) ?: 120
         virtualOffset = 0L
         pendingSeek = -1L
-        anchorSection = 0
+        loopIndex = -1
+        resetFade()
+        beatCount = 0
+        listener?.onBeat(-1)
+        listener?.onStageStateChanged()
 
         music = if (newSong.hasAudio) prepare(File(newSong.path), looping = false) else null
         music?.setOnCompletionListener { finishSong() }
@@ -121,7 +140,7 @@ class LiveAudioService : Service() {
         mixer.setVisible(MixerState.FX, music != null)
 
         mixer.setVisible(MixerState.LOOP, newSong.loopPath.isNotBlank())
-        mixer.volume[MixerState.LOOP] = newSong.loopVolume.coerceIn(0, 100)
+        loadPreset(newSong)
         val loopFile = stage.loop(newSong)
         loopPlayer = loopFile?.let { prepare(it, looping = true) }
         if (newSong.loopPath.isNotBlank() && loopPlayer == null) {
@@ -202,7 +221,7 @@ class LiveAudioService : Service() {
             virtualStartedAt = SystemClock.elapsedRealtime()
         }
         runCatching { loopPlayer?.start() }
-        anchorSection = sectionIndexAt(position())
+        beatCount = 0
         nextBeatAt = SystemClock.uptimeMillis()
         handler.post(beat)
         handler.post(ticker)
@@ -224,16 +243,20 @@ class LiveAudioService : Service() {
         playing = false
         handler.removeCallbacks(beat)
         handler.removeCallbacks(ticker)
+        listener?.onBeat(-1)
         runCatching { music?.pause() }
         runCatching { loopPlayer?.pause() }
     }
 
     /** Para tudo, volta ao início e encerra o pad com fade-out. */
     fun stop() {
+        loopIndex = -1
+        listener?.onStageStateChanged()
         halt()
         seekTo(0L)
         runCatching { loopPlayer?.seekTo(0) }
         releasePads()
+        resetFade()
         loadPads()
         releaseWakeLock()
         if (foregroundStarted) {
@@ -245,15 +268,31 @@ class LiveAudioService : Service() {
     }
 
     private fun finishSong() {
+        // Loop na última seção: o MP3 terminou antes do salto, então recomeça a seção.
+        if (playing && loopIndex >= 0 && loopIndex == sections.lastIndex) {
+            jump(sections[loopIndex].startMs)
+            runCatching { music?.start() }
+            return
+        }
+        loopIndex = -1
+        listener?.onStageStateChanged()
         halt()
         seekTo(0L)
         updateNotification()
         listener?.onPlaybackChanged(false)
     }
 
+    /** Salto pedido pelo músico: solta o loop se sair da seção. */
     fun seekTo(positionMs: Long) {
         val target = positionMs.coerceIn(0L, duration())
-        anchorSection = sectionIndexAt(target)
+        if (loopIndex >= 0 && sectionIndexAt(target) != loopIndex) {
+            loopIndex = -1
+            listener?.onStageStateChanged()
+        }
+        jump(target)
+    }
+
+    private fun jump(target: Long) {
         val player = music
         if (player != null) {
             pendingSeek = target
@@ -264,23 +303,36 @@ class LiveAudioService : Service() {
         }
     }
 
-    fun setLoopSection(value: Boolean) {
-        loopSection = value
-        anchorSection = sectionIndexAt(position())
+    fun sectionEnd(index: Int): Long = sections.getOrNull(index + 1)?.startMs ?: duration()
+
+    /**
+     * Trava ou solta o loop de uma seção. Se a posição atual estiver fora dela,
+     * salta para o início da seção ao travar.
+     */
+    fun toggleSectionLoop(index: Int) {
+        val section = sections.getOrNull(index) ?: return
+        loopIndex = if (loopIndex == index) -1 else index
+        if (loopIndex >= 0) {
+            val pos = position()
+            if (pos < section.startMs || pos >= sectionEnd(index)) seekTo(section.startMs)
+        }
+        listener?.onStageStateChanged()
     }
 
     private val ticker = object : Runnable {
         override fun run() {
             if (!playing) return
-            val position = position()
-            if (loopSection && anchorSection >= 0) {
-                val start = sections.getOrNull(anchorSection)?.startMs ?: 0L
-                val end = sections.getOrNull(anchorSection + 1)?.startMs ?: duration()
-                if (position >= end - 60L) seekTo(start)
-            } else {
-                anchorSection = sectionIndexAt(position)
+            val section = sections.getOrNull(loopIndex)
+            if (section != null) {
+                val margin = if (loopIndex == sections.lastIndex) 150L else 60L
+                if (position() >= sectionEnd(loopIndex) - margin) {
+                    // O loop salta sem reiniciar o click, para o andamento não quebrar.
+                    jump(section.startMs)
+                    handler.postDelayed(this, 50L)
+                    return
+                }
             }
-            if (music == null && position >= duration()) {
+            if (music == null && position() >= duration()) {
                 finishSong()
                 return
             }
@@ -293,7 +345,12 @@ class LiveAudioService : Service() {
         override fun run() {
             if (!playing) return
             val level = mixer.gain(MixerState.CLICK)
-            if (level > 0f) soundPool?.play(clickId, level, level, 1, 0, 1f)
+            if (level > 0f) {
+                val (left, right) = mixer.stereo(MixerState.CLICK, level)
+                soundPool?.play(clickId, left, right, 1, 0, 1f)
+            }
+            listener?.onBeat(beatCount % 4)
+            beatCount++
             // Agenda pelo horário ideal para o andamento não atrasar aos poucos.
             nextBeatAt += 60_000L / bpm
             handler.postAtTime(this, nextBeatAt)
@@ -337,7 +394,7 @@ class LiveAudioService : Service() {
                     return
                 }
                 fadingPads[player] = layer to envelope
-                setLevel(player, mixer.gain(layer) * envelope)
+                setLevel(player, layer, mixer.gain(layer) * envelope)
                 handler.postDelayed(this, 40L)
             }
         })
@@ -360,27 +417,102 @@ class LiveAudioService : Service() {
         mixer.volume[channel] = percent.coerceIn(0, 100)
         if (channel != MixerState.LOOP) preferences.edit().putInt("${channel}_level", percent).apply()
         applyMix()
+        savePreset()
     }
 
     fun setMuted(channel: String, muted: Boolean) {
         mixer.setMuted(channel, muted)
         applyMix()
+        savePreset()
     }
 
     fun setSolo(channel: String, solo: Boolean) {
         mixer.setSolo(channel, solo)
         applyMix()
+        savePreset()
     }
 
-    private fun setLevel(player: MediaPlayer?, level: Float) {
-        runCatching { player?.setVolume(level, level) }
+    private fun presetKey(value: Song) = "mix_" + value.syncId.ifBlank { value.id.toString() }
+
+    /** Música sem preset próprio usa o mix padrão (e o volume de loop do desktop). */
+    private fun loadPreset(value: Song) {
+        val base = preferences.getString(KEY_DEFAULT, null) ?: factoryPreset
+        val own = if (globalMix) null else preferences.getString(presetKey(value), null)
+        mixer.decode(own ?: base)
+        if (own == null && !globalMix) mixer.volume[MixerState.LOOP] = value.loopVolume.coerceIn(0, 100)
+        applyMix()
+    }
+
+    private fun savePreset() {
+        val current = song ?: return
+        val key = if (globalMix) KEY_DEFAULT else presetKey(current)
+        preferences.edit().putString(key, mixer.encode()).apply()
+    }
+
+    fun useGlobalMix(value: Boolean) {
+        if (globalMix == value) return
+        globalMix = value
+        preferences.edit().putBoolean(KEY_GLOBAL, value).apply()
+        if (value) {
+            savePreset()
+        } else {
+            song?.let { loadPreset(it) }
+        }
+        listener?.onStageStateChanged()
+    }
+
+    /** O mix atual passa a valer para as músicas que ainda não têm preset próprio. */
+    fun saveAsDefaultMix() {
+        preferences.edit().putString(KEY_DEFAULT, mixer.encode()).apply()
+        if (globalMix) savePreset()
+    }
+
+    fun setPan(channel: String, pan: Int) {
+        mixer.pan[channel] = pan.coerceIn(-1, 1)
+        preferences.edit().putInt("${channel}_pan", mixer.panOf(channel)).apply()
+        applyMix()
+    }
+
+    // ---------- fade de emergência ----------
+    private val fadeStep = object : Runnable {
+        override fun run() {
+            val now = SystemClock.uptimeMillis()
+            val elapsed = (now - fadeLastTick).coerceIn(1L, 200L)
+            fadeLastTick = now
+            val step = elapsed / EMERGENCY_FADE_MS.toFloat()
+            ramp = if (faded) (ramp - step).coerceAtLeast(0f) else (ramp + step).coerceAtMost(1f)
+            applyMix()
+            if (ramp > 0f && ramp < 1f) handler.postDelayed(this, 40L)
+        }
+    }
+
+    /** Baixa FX e pads suavemente em ~1,5 s; uma segunda chamada os traz de volta. */
+    fun toggleFade() {
+        faded = !faded
+        fadeLastTick = SystemClock.uptimeMillis()
+        handler.removeCallbacks(fadeStep)
+        handler.post(fadeStep)
+        listener?.onStageStateChanged()
+    }
+
+    private fun resetFade() {
+        val wasFaded = faded
+        handler.removeCallbacks(fadeStep)
+        faded = false
+        ramp = 1f
+        if (wasFaded) listener?.onStageStateChanged()
+    }
+
+    private fun setLevel(player: MediaPlayer?, channel: String, level: Float) {
+        val (left, right) = mixer.stereo(channel, level)
+        runCatching { player?.setVolume(left, right) }
     }
 
     private fun applyMix() {
-        setLevel(music, mixer.gain(MixerState.FX))
-        setLevel(loopPlayer, mixer.gain(MixerState.LOOP))
-        pads.forEach { (layer, player) -> setLevel(player, mixer.gain(layer)) }
-        fadingPads.forEach { (player, state) -> setLevel(player, mixer.gain(state.first) * state.second) }
+        setLevel(music, MixerState.FX, mixer.gain(MixerState.FX) * ramp)
+        setLevel(loopPlayer, MixerState.LOOP, mixer.gain(MixerState.LOOP))
+        pads.forEach { (layer, player) -> setLevel(player, layer, mixer.gain(layer) * ramp) }
+        // Pads já saindo têm volume atualizado só pelo seu próprio fadeOut (evita oscilação ao resetar o fade).
     }
 
     // ---------- notificação ----------
@@ -489,5 +621,8 @@ class LiveAudioService : Service() {
         private const val CHANNEL_ID = "live-playback"
         private const val NOTIFICATION_ID = 8120
         private const val PAD_FADE_MS = 3000L
+        private const val EMERGENCY_FADE_MS = 1500f
+        private const val KEY_GLOBAL = "mix_global"
+        private const val KEY_DEFAULT = "mix_default"
     }
 }

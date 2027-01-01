@@ -5,9 +5,32 @@ class MixerState {
     val volume = mutableMapOf(
         CLICK to 80, SHIMMER to 70, GUITAR to 65, CUSTOM to 60, LOOP to 75, FX to 60
     )
+    val pan = mutableMapOf<String, Int>()
     private val muted = mutableSetOf(CLICK, LOOP, FX)
     private val solo = mutableSetOf<String>()
     private val visible = volume.keys.toMutableSet()
+
+    fun panOf(channel: String) = pan[channel] ?: 0
+
+    /** Volume esquerdo e direito com o roteamento aplicado (-1=L, 0=C, 1=R). */
+    fun stereo(channel: String, level: Float): Pair<Float, Float> =
+        (if (panOf(channel) > 0) 0f else level) to (if (panOf(channel) < 0) 0f else level)
+
+    /** Preset: "canal:volume:mute:solo" separados por ponto e vírgula. */
+    fun encode(): String = ALL.joinToString(";") {
+        "$it:${volume[it] ?: 0}:${if (isMuted(it)) 1 else 0}:${if (isSolo(it)) 1 else 0}"
+    }
+
+    fun decode(preset: String) {
+        preset.split(";").forEach { item ->
+            val parts = item.split(":")
+            val channel = parts.first()
+            if (parts.size != 4 || channel !in ALL) return@forEach
+            volume[channel] = parts[1].toIntOrNull()?.coerceIn(0, 100) ?: return@forEach
+            setMuted(channel, parts[2] == "1")
+            setSolo(channel, parts[3] == "1")
+        }
+    }
 
     fun isMuted(channel: String) = channel in muted
     fun isSolo(channel: String) = channel in solo

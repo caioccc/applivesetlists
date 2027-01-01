@@ -1,19 +1,24 @@
 package com.livesetlists.nativeapp
 
 import android.app.AlertDialog
+import android.graphics.Typeface
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.ServiceConnection
+import android.content.res.ColorStateList
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.view.GestureDetector
 import android.view.Gravity
+import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
+import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
+import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.Switch
 import android.widget.TextView
@@ -41,18 +46,37 @@ class LiveScreen(context: Context, private val db: LocalDb, private val onExit: 
     private val sectionList = LinearLayout(context).apply { orientation = VERTICAL }
     private val sectionScroll = ScrollView(context)
     private val sectionInfo = context.text("", 13f, Palette.TEXT_DIM)
-    private val sectionViews = mutableListOf<Triple<View, TextView, Section>>()
+    private val sectionViews = mutableListOf<SectionCard>()
     private val strips = mutableMapOf<String, Strip>()
     private val timeline = TimelineView(context)
     private val elapsed = context.text("0:00", 13f, Palette.TEXT_DIM)
     private val total = context.text("0:00", 13f, Palette.TEXT_DIM)
     private val playButton = transportButton("▶", "Reproduzir ou pausar", 64f) { togglePlay() }
+    private val beatView = BeatView(context)
+    private val bpmLabel = context.text("", 14f, Palette.TEXT_DIM, bold = true)
+    private val fadeButton = context.text("▼ Fade FX/Pads", 12f, Palette.GOLD, bold = true)
 
-    private class Strip(val root: View, val fader: VerticalFader, val mute: TextView, val solo: TextView)
+    private class Strip(
+        val root: View, val fader: VerticalFader, val pan: PanKnob, val mute: TextView, val solo: TextView
+    )
+    private class SectionCard(
+        val root: View, val badge: TextView, val countdown: TextView, val progress: ProgressBar, val section: Section
+    )
 
     private val serviceListener = object : LiveAudioService.Listener {
         override fun onPlaybackChanged(playing: Boolean) {
             renderPlayState(playing)
+        }
+
+        override fun onBeat(beat: Int) {
+            beatView.pulse(beat, service?.bpm ?: 120)
+        }
+
+        override fun onStageStateChanged() {
+            syncMixer()
+            paintSections()
+            updateFadeButton()
+            service?.let { renderCountdown(it.position()) }
         }
 
         override fun onError(message: String) {
@@ -124,7 +148,10 @@ class LiveScreen(context: Context, private val db: LocalDb, private val onExit: 
             clickable(this) { onExit() }
         }
         header.addView(title, LayoutParams(0, -2, 1f))
-        header.addView(setlistName)
+        beatView.contentDescription = "Metrônomo visual"
+        header.addView(beatView, LayoutParams(dp(132f), dp(28f)))
+        header.addView(bpmLabel, LayoutParams(-2, -2).apply { marginStart = dp(10f); marginEnd = dp(10f) })
+        header.addView(setlistName.apply { gravity = Gravity.END }, LayoutParams(0, -2, 1f))
         addView(header)
     }
 
@@ -138,7 +165,7 @@ class LiveScreen(context: Context, private val db: LocalDb, private val onExit: 
         val middle = LinearLayout(context).apply { setPadding(dp(10f), 0, dp(10f), 0) }
         val left = panel()
         val leftHeader = row()
-        leftHeader.addView(context.text("SEÇÕES • Toque para selecionar", 13f, Palette.TEXT_DIM, true), LayoutParams(0, -2, 1f))
+        leftHeader.addView(context.text("SEÇÕES • 2 toques/segurar: loop", 13f, Palette.TEXT_DIM, true), LayoutParams(0, -2, 1f))
         leftHeader.addView(sectionInfo)
         left.addView(leftHeader)
         sectionScroll.addView(sectionList)
@@ -148,9 +175,15 @@ class LiveScreen(context: Context, private val db: LocalDb, private val onExit: 
         val right = panel()
         val rightHeader = row()
         rightHeader.addView(context.text("MIXER DE PALCO", 13f, Palette.TEXT_DIM, true), LayoutParams(0, -2, 1f))
+        fadeButton.gravity = Gravity.CENTER
+        fadeButton.setPadding(dp(12f), 0, dp(12f), 0)
+        fadeButton.contentDescription = "Fade de emergência: toque para abaixar ou voltar FX e Pads suavemente"
+        clickable(fadeButton) { service?.toggleFade() }
+        updateFadeButton()
+        rightHeader.addView(fadeButton, LayoutParams(-2, dp(if (compact) 28f else 36f)).apply { marginEnd = dp(8f) })
         rightHeader.addView(context.text("⚙", 22f, Palette.TEXT_DIM).apply {
             gravity = Gravity.CENTER
-            contentDescription = "Andamento, tom do pad e loop de seção"
+            contentDescription = "Andamento, tom do pad e presets do mixer"
             clickable(this) { openSettings() }
         }, LayoutParams(dp(44f), dp(if (compact) 28f else 36f)))
         right.addView(rightHeader)
@@ -182,6 +215,10 @@ class LiveScreen(context: Context, private val db: LocalDb, private val onExit: 
         val fader = VerticalFader(context).apply { contentDescription = "Volume $title $subtitle" }
         fader.onChange = { service?.setVolume(channel, it) }
         root.addView(fader, LayoutParams(-1, 0, 1f))
+        val knob = PanKnob(context)
+        knob.pan = 0
+        knob.onChange = { service?.setPan(channel, it) }
+        root.addView(knob, LayoutParams(-1, dp(if (compact) 32f else 44f)))
         val buttons = row()
         val mute = toggle("M", "Mute $title") { service?.let { live -> live.setMuted(channel, !live.mixer.isMuted(channel)) } }
         val solo = toggle("S", "Solo $title") { service?.let { live -> live.setSolo(channel, !live.mixer.isSolo(channel)) } }
@@ -189,7 +226,7 @@ class LiveScreen(context: Context, private val db: LocalDb, private val onExit: 
         buttons.addView(mute, LayoutParams(0, size, 1f).apply { marginEnd = dp(3f) })
         buttons.addView(solo, LayoutParams(0, size, 1f))
         root.addView(buttons)
-        return Strip(root, fader, mute, solo)
+        return Strip(root, fader, knob, mute, solo)
     }
 
     private fun toggle(label: String, description: String, action: () -> Unit) =
@@ -307,7 +344,23 @@ class LiveScreen(context: Context, private val db: LocalDb, private val onExit: 
         songViews.clear()
         songs.forEach { song ->
             val card = column().apply { setPadding(dp(2f), dp(2f), dp(2f), dp(2f)); clipToOutline = true }
-            card.addView(context.thumbnail(song, 16f), LayoutParams(-1, dp(if (compact) 54f else 96f)))
+            val art = context.thumbnail(song, 16f)
+            if (!song.hasAudio) {
+                val noFx = context.pill("Sem FX", 0xE6141519.toInt(), Palette.GOLD).apply {
+                    textSize = 10f
+                    typeface = Typeface.DEFAULT_BOLD
+                    setPadding(dp(8f), dp(3f), dp(8f), dp(3f))
+                    background = context.rounded(0xE6141519.toInt(), 50f, Palette.GOLD, 1f)
+                    contentDescription = "Sem MP3 sincronizado: fader FX indisponível"
+                }
+                art.addView(
+                    noFx,
+                    FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.START).apply {
+                        setMargins(dp(6f), dp(6f), 0, 0)
+                    }
+                )
+            }
+            card.addView(art, LayoutParams(-1, dp(if (compact) 54f else 96f)))
             val info = column().apply { setPadding(dp(10f), dp(6f), dp(10f), dp(6f)) }
             val titleRow = row()
             titleRow.addView(context.text(song.title, 14f, bold = true), LayoutParams(0, -2, 1f))
@@ -362,13 +415,13 @@ class LiveScreen(context: Context, private val db: LocalDb, private val onExit: 
         selected?.stageNotes?.takeIf { it.isNotBlank() }?.let { notes ->
             sectionList.addView(context.text("Notas: $notes", 13f, Palette.GOLD).apply { maxLines = 3 })
         }
-        sections.forEach { section ->
+        sections.forEachIndexed { index, section ->
             val card = column().apply {
                 gravity = Gravity.CENTER_VERTICAL
                 minimumHeight = dp(if (compact) 52f else 64f)
                 setPadding(dp(14f), dp(8f), dp(14f), dp(8f))
                 contentDescription = "${section.name}, ${formatMs(section.startMs)}"
-                clickable(this) { seek(section.startMs) }
+                isClickable = true
             }
             val top = row()
             top.addView(context.text(section.name, 19f, bold = true), LayoutParams(0, -2, 1f))
@@ -376,27 +429,109 @@ class LiveScreen(context: Context, private val db: LocalDb, private val onExit: 
             top.addView(now)
             card.addView(top)
             card.addView(context.text(formatMs(section.startMs), 12f, Palette.TEXT_DIM))
+            val countdown = context.text("", 13f, Palette.TEXT, bold = true)
+            card.addView(countdown, LayoutParams(-1, -2).apply { topMargin = dp(2f) })
+            val progress = ProgressBar(context, null, android.R.attr.progressBarStyleHorizontal).apply {
+                max = 1000
+                progressTintList = ColorStateList.valueOf(Palette.TEXT)
+                progressBackgroundTintList = ColorStateList.valueOf(0x55000000)
+            }
+            card.addView(progress, LayoutParams(-1, dp(5f)).apply { topMargin = dp(4f) })
+            val gestures = GestureDetector(context, object : GestureDetector.SimpleOnGestureListener() {
+                override fun onDown(e: MotionEvent) = true
+
+                // Toque simples salta para a seção; duplo toque ou segurar trava/solta o loop.
+                override fun onSingleTapUp(e: MotionEvent): Boolean {
+                    if (index != activeSection) seek(section.startMs)
+                    return true
+                }
+
+                override fun onDoubleTap(e: MotionEvent): Boolean {
+                    card.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+                    service?.toggleSectionLoop(index)
+                    return true
+                }
+
+                override fun onLongPress(e: MotionEvent) {
+                    card.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                    service?.toggleSectionLoop(index)
+                }
+            })
+            card.setOnTouchListener { _, event -> gestures.onTouchEvent(event) }
             sectionList.addView(card, LayoutParams(-1, -2).apply { bottomMargin = dp(8f) })
-            sectionViews += Triple(card, now, section)
+            sectionViews += SectionCard(card, now, countdown, progress, section)
         }
         if (sections.isEmpty()) {
             sectionList.addView(context.text("Sem seções. Adicione no desktop e sincronize.", 14f, Palette.MUTED).apply { maxLines = 3 })
-            sectionInfo.text = ""
         }
-        highlightSection(if (sections.isEmpty()) -1 else 0)
+        activeSection = if (sections.isEmpty()) -1 else 0
+        paintSections()
+        sectionViews.getOrNull(activeSection)?.let {
+            sectionInfo.text = "${activeSection + 1} de ${sections.size} • ${formatMs(it.section.startMs)}"
+        } ?: run { sectionInfo.text = "" }
     }
 
     private fun highlightSection(index: Int) {
         if (index == activeSection) return
         activeSection = index
-        sectionViews.forEachIndexed { position, (card, now, section) ->
-            val color = context.sectionColor(section.name)
-            val active = position == index
-            card.background = context.rounded(if (active) color else Palette.SURFACE_RAISED, 12f, color, 2f)
-            now.visibility = if (active) View.VISIBLE else View.GONE
-            if (active) sectionScroll.post { sectionScroll.smoothScrollTo(0, (card.top - dp(6f)).coerceAtLeast(0)) }
+        paintSections()
+        sectionViews.getOrNull(index)?.let { card ->
+            sectionScroll.post { sectionScroll.smoothScrollTo(0, (card.root.top - dp(6f)).coerceAtLeast(0)) }
+            sectionInfo.text = "${index + 1} de ${sections.size} • ${formatMs(card.section.startMs)}"
         }
-        sectionViews.getOrNull(index)?.let { sectionInfo.text = "${index + 1} de ${sections.size} • ${formatMs(it.third.startMs)}" }
+    }
+
+    private fun updateFadeButton() {
+        val faded = service?.faded == true
+        fadeButton.text = if (faded) "▲ Voltar FX/Pads" else "▼ Fade FX/Pads"
+        fadeButton.setTextColor(if (faded) Palette.BG else Palette.GOLD)
+        fadeButton.background = context.rounded(if (faded) Palette.GOLD else Palette.SURFACE_SOFT, 8f, Palette.GOLD)
+    }
+
+    private fun paintSections() {
+        val looped = service?.loopIndex ?: -1
+        sectionViews.forEachIndexed { position, card ->
+            val color = context.sectionColor(card.section.name)
+            val active = position == activeSection
+            val loop = position == looped
+            card.root.background = context.rounded(
+                if (active) color else Palette.SURFACE_RAISED,
+                12f,
+                if (loop) Palette.GOLD else color,
+                if (loop) 4f else 2f
+            )
+            card.badge.visibility = if (active || loop) View.VISIBLE else View.GONE
+            card.countdown.visibility = if (active) View.VISIBLE else View.GONE
+            card.progress.visibility = if (active) View.VISIBLE else View.GONE
+            if (loop) {
+                card.badge.text = "⟲ EM LOOP"
+                card.badge.background = context.rounded(Palette.ACCENT, 50f)
+                card.badge.setTextColor(Palette.BG)
+            } else {
+                card.badge.text = "AGORA"
+                card.badge.background = context.rounded(Palette.GOLD, 50f)
+                card.badge.setTextColor(Palette.BG)
+            }
+        }
+    }
+
+    /** Barra de progresso e contagem regressiva até a próxima seção, em segundos e compassos 4/4. */
+    private fun renderCountdown(position: Long) {
+        val live = service ?: return
+        val card = sectionViews.getOrNull(activeSection) ?: return
+        if (live.song?.id != selected?.id) return
+        val start = card.section.startMs
+        val end = live.sectionEnd(activeSection).coerceAtLeast(start + 1L)
+        val remaining = (end - position).coerceAtLeast(0L)
+        val seconds = (remaining + 999) / 1000
+        val bars = (remaining * live.bpm + 239_999L) / 240_000L
+        val target = when {
+            live.loopIndex == activeSection -> "repetir"
+            else -> sections.getOrNull(activeSection + 1)?.name ?: "o fim"
+        }
+        val value = "${seconds}s • $bars comp. até $target"
+        if (card.countdown.text.toString() != value) card.countdown.text = value
+        card.progress.progress = ((position - start) * 1000 / (end - start)).toInt().coerceIn(0, 1000)
     }
 
     // ---------- reprodução ----------
@@ -411,9 +546,11 @@ class LiveScreen(context: Context, private val db: LocalDb, private val onExit: 
     }
 
     private fun renderPlayState(playing: Boolean) {
-        playButton.text = if (playing) "❚❚" else "▶"
+        playButton.text = if (playing) "⏸" else "▶"
         playButton.setTextColor(if (playing) Palette.BG else Palette.ACCENT)
         playButton.background = context.rounded(if (playing) Palette.ACCENT else Palette.SURFACE_SOFT, 64f, Palette.ACCENT, 2f)
+        bpmLabel.text = service?.takeIf { it.song != null }?.let { "${it.bpm} BPM" }.orEmpty()
+        if (!playing) beatView.pulse(-1)
         highlightSong()
     }
 
@@ -421,6 +558,7 @@ class LiveScreen(context: Context, private val db: LocalDb, private val onExit: 
         timeline.setPosition(position)
         elapsed.text = formatMs(position)
         highlightSection(sections.indexOfLast { it.startMs <= position }.coerceAtLeast(if (sections.isEmpty()) -1 else 0))
+        renderCountdown(position)
     }
 
     private fun refreshPosition() {
@@ -446,6 +584,7 @@ class LiveScreen(context: Context, private val db: LocalDb, private val onExit: 
             strip.fader.isEnabled = available
             strip.root.alpha = if (available) 1f else 0.45f
             strip.fader.value = live.mixer.volume[channel] ?: 0
+            strip.pan.pan = live.mixer.panOf(channel)
             paintToggle(strip.mute, live.mixer.isMuted(channel), Palette.DANGER)
             paintToggle(strip.solo, live.mixer.isSolo(channel), Palette.GOLD)
         }
@@ -468,16 +607,44 @@ class LiveScreen(context: Context, private val db: LocalDb, private val onExit: 
             line.addView(transportButton("+", "Aumentar $title", 48f) { change(1); shown.text = value() }, LayoutParams(dp(48f), dp(48f)))
             layout.addView(line)
         }
-        stepper("BPM", { live.bpm.toString() }) { live.changeBpm(it) }
+        stepper("BPM", { live.bpm.toString() }) { live.changeBpm(it); renderPlayState(live.playing) }
         stepper("Tom do pad", { live.padKey }) { live.shiftPadKey(it); syncMixer() }
         layout.addView(Switch(context).apply {
             text = "Repetir a seção atual"
             setTextColor(Palette.TEXT)
             minHeight = dp(56f)
-            isChecked = live.loopSection
-            setOnCheckedChangeListener { _, checked -> live.setLoopSection(checked) }
+            fun currentIndex() = sections.indexOfLast { it.startMs <= live.position() }
+                .coerceAtLeast(if (sections.isEmpty()) -1 else 0)
+            isChecked = currentIndex() >= 0 && live.loopIndex == currentIndex()
+            setOnCheckedChangeListener { _, checked ->
+                val idx = currentIndex()
+                if (idx >= 0 && (live.loopIndex == idx) != checked) live.toggleSectionLoop(idx)
+            }
         })
-        AlertDialog.Builder(context).setTitle("Ajustes da música").setView(layout).setPositiveButton("Fechar", null).show()
+        layout.addView(context.text("MIXER DE PALCO", 12f, Palette.TEXT_DIM, true).apply {
+            setPadding(0, dp(12f), 0, dp(4f))
+        })
+        layout.addView(Switch(context).apply {
+            text = "Mesmo mixer para todas as músicas"
+            setTextColor(Palette.TEXT)
+            minHeight = dp(56f)
+            isChecked = live.globalMix
+            setOnCheckedChangeListener { _, checked -> live.useGlobalMix(checked) }
+        })
+        layout.addView(context.text("Salvar mix atual como padrão", 16f, Palette.ACCENT, true).apply {
+            gravity = Gravity.CENTER
+            contentDescription = "Salvar mix atual como padrão para músicas sem preset"
+            background = context.rounded(Palette.SURFACE_SOFT, 10f, Palette.BORDER)
+            clickable(this) {
+                live.saveAsDefaultMix()
+                Toast.makeText(context, "Padrão salvo para músicas sem preset próprio.", Toast.LENGTH_SHORT).show()
+            }
+        }, LayoutParams(-1, dp(50f)).apply { topMargin = dp(8f); bottomMargin = dp(8f) })
+        AlertDialog.Builder(context)
+            .setTitle("Ajustes da música")
+            .setView(ScrollView(context).apply { addView(layout) })
+            .setPositiveButton("Fechar", null)
+            .show()
     }
 
     fun release() {

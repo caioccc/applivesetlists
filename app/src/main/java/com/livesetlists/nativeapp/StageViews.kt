@@ -123,6 +123,116 @@ class VerticalFader(context: Context) : View(context) {
 }
 
 /** Trilha com um ponto por seção e o cursor de progresso. */
+/** Metrônomo visual 4/4: o tempo 1 acende maior e na cor de destaque. */
+class BeatView(context: Context) : View(context) {
+    private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private var beat = -1
+    private var pulseMs = 130L
+    private val off = Runnable {
+        beat = -1
+        invalidate()
+    }
+
+    fun pulse(value: Int, bpm: Int = 120) {
+        removeCallbacks(off)
+        beat = value
+        invalidate()
+        if (value in 0..3) {
+            pulseMs = (30_000L / bpm.coerceIn(20, 300) / 2).coerceIn(90L, 220L)
+            postDelayed(off, pulseMs)
+        }
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        val slot = width / 4f
+        val base = minOf(slot, height.toFloat())
+        val cy = height / 2f
+        for (index in 0..3) {
+            val lit = index == beat
+            val cx = slot * index + slot / 2
+            if (index == 0) {
+                paint.style = Paint.Style.STROKE
+                paint.strokeWidth = context.dp(1.5f).toFloat()
+                paint.color = if (lit) Palette.ACCENT else Palette.BORDER
+                canvas.drawCircle(cx, cy, base * if (lit) 0.48f else 0.38f, paint)
+                paint.style = Paint.Style.FILL
+            }
+            paint.color = when {
+                !lit -> Palette.BEAT_OFF
+                index == 0 -> Palette.ACCENT
+                else -> Palette.TEXT
+            }
+            val size = when {
+                !lit && index == 0 -> 0.28f
+                !lit -> 0.22f
+                index == 0 -> 0.40f
+                else -> 0.32f
+            }
+            canvas.drawCircle(cx, cy, base * size, paint)
+        }
+    }
+}
+
+/** Chave rotativa L · C · R: toque escolhe o lado de saída. */
+class PanKnob(context: Context) : View(context) {
+    private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+    var onChange: ((Int) -> Unit)? = null
+    var pan = 0
+        set(value) {
+            field = value.coerceIn(-1, 1)
+            contentDescription = "Saída: " + listOf("esquerda", "centro", "direita")[field + 1]
+            invalidate()
+        }
+
+    override fun onDraw(canvas: Canvas) {
+        val cx = width / 2f
+        val cy = height * 0.62f
+        val radius = minOf(height * 0.30f, width * 0.18f)
+        paint.style = Paint.Style.FILL
+        paint.color = Palette.SURFACE_SOFT
+        canvas.drawCircle(cx, cy, radius, paint)
+        paint.style = Paint.Style.STROKE
+        paint.strokeWidth = context.dp(2f).toFloat()
+        paint.color = if (pan == 0) Palette.BORDER else Palette.ACCENT
+        canvas.drawCircle(cx, cy, radius, paint)
+        val angle = Math.toRadians(pan * 70.0)
+        paint.color = Palette.TEXT
+        paint.strokeWidth = context.dp(3f).toFloat()
+        canvas.drawLine(
+            cx, cy,
+            cx + (kotlin.math.sin(angle) * radius).toFloat(),
+            cy - (kotlin.math.cos(angle) * radius).toFloat(),
+            paint
+        )
+        paint.style = Paint.Style.FILL
+        paint.textAlign = Paint.Align.CENTER
+        paint.typeface = Typeface.DEFAULT_BOLD
+        paint.textSize = minOf(height * 0.26f, context.dp(12f).toFloat())
+        listOf(
+            Triple("L", cx - radius * 2.1f, cy),
+            Triple("C", cx, cy - radius - context.dp(3f)),
+            Triple("R", cx + radius * 2.1f, cy)
+        ).forEachIndexed { index, (label, x, y) ->
+            paint.color = if (pan == index - 1) Palette.ACCENT else Palette.MUTED
+            canvas.drawText(label, x, y, paint)
+        }
+    }
+
+    override fun onTouchEvent(event: MotionEvent): Boolean {
+        if (event.actionMasked == MotionEvent.ACTION_UP && width > 0) {
+            pan = (event.x / width * 3).toInt().coerceIn(0, 2) - 1
+            onChange?.invoke(pan)
+            performClick()
+        }
+        return true
+    }
+
+    override fun performClick(): Boolean {
+        super.performClick()
+        return true
+    }
+}
+
 class TimelineView(context: Context) : View(context) {
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
     private var duration = 1L
