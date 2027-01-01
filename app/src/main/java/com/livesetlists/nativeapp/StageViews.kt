@@ -128,6 +128,11 @@ class BeatView(context: Context) : View(context) {
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
     private var beat = -1
     private var pulseMs = 130L
+    var beats = 4
+        set(value) {
+            field = value.coerceIn(2, 12)
+            invalidate()
+        }
     private val off = Runnable {
         beat = -1
         invalidate()
@@ -137,17 +142,17 @@ class BeatView(context: Context) : View(context) {
         removeCallbacks(off)
         beat = value
         invalidate()
-        if (value in 0..3) {
+        if (value >= 0) {
             pulseMs = (30_000L / bpm.coerceIn(20, 300) / 2).coerceIn(90L, 220L)
             postDelayed(off, pulseMs)
         }
     }
 
     override fun onDraw(canvas: Canvas) {
-        val slot = width / 4f
+        val slot = width.toFloat() / beats
         val base = minOf(slot, height.toFloat())
         val cy = height / 2f
-        for (index in 0..3) {
+        for (index in 0 until beats) {
             val lit = index == beat
             val cx = slot * index + slot / 2
             if (index == 0) {
@@ -173,7 +178,7 @@ class BeatView(context: Context) : View(context) {
     }
 }
 
-/** Chave rotativa L · C · R: toque escolhe o lado de saída. */
+/** Seletor L · C · R: um toque escolhe o lado de saída. */
 class PanKnob(context: Context) : View(context) {
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
     var onChange: ((Int) -> Unit)? = null
@@ -185,36 +190,22 @@ class PanKnob(context: Context) : View(context) {
         }
 
     override fun onDraw(canvas: Canvas) {
-        val cx = width / 2f
-        val cy = height * 0.62f
-        val radius = minOf(height * 0.30f, width * 0.18f)
-        paint.style = Paint.Style.FILL
-        paint.color = Palette.SURFACE_SOFT
-        canvas.drawCircle(cx, cy, radius, paint)
-        paint.style = Paint.Style.STROKE
-        paint.strokeWidth = context.dp(2f).toFloat()
-        paint.color = if (pan == 0) Palette.BORDER else Palette.ACCENT
-        canvas.drawCircle(cx, cy, radius, paint)
-        val angle = Math.toRadians(pan * 70.0)
-        paint.color = Palette.TEXT
-        paint.strokeWidth = context.dp(3f).toFloat()
-        canvas.drawLine(
-            cx, cy,
-            cx + (kotlin.math.sin(angle) * radius).toFloat(),
-            cy - (kotlin.math.cos(angle) * radius).toFloat(),
-            paint
-        )
-        paint.style = Paint.Style.FILL
+        val slot = width / 3f
+        val inset = context.dp(2f).toFloat()
+        val corner = context.dp(6f).toFloat()
         paint.textAlign = Paint.Align.CENTER
         paint.typeface = Typeface.DEFAULT_BOLD
-        paint.textSize = minOf(height * 0.26f, context.dp(12f).toFloat())
-        listOf(
-            Triple("L", cx - radius * 2.1f, cy),
-            Triple("C", cx, cy - radius - context.dp(3f)),
-            Triple("R", cx + radius * 2.1f, cy)
-        ).forEachIndexed { index, (label, x, y) ->
-            paint.color = if (pan == index - 1) Palette.ACCENT else Palette.MUTED
-            canvas.drawText(label, x, y, paint)
+        paint.textSize = minOf(height * 0.42f, context.dp(15f).toFloat())
+        listOf("L", "C", "R").forEachIndexed { index, label ->
+            val selected = index - 1 == pan
+            if (selected) {
+                paint.color = Palette.SURFACE_SOFT
+                canvas.drawRoundRect(
+                    slot * index + inset, inset, slot * (index + 1) - inset, height - inset, corner, corner, paint
+                )
+            }
+            paint.color = if (!selected) Palette.MUTED else if (pan == 0) Palette.TEXT else Palette.ACCENT
+            canvas.drawText(label, slot * index + slot / 2, height / 2f - (paint.ascent() + paint.descent()) / 2, paint)
         }
     }
 
@@ -259,16 +250,19 @@ class TimelineView(context: Context) : View(context) {
         val half = context.dp(4f).toFloat()
         paint.color = Palette.SURFACE_SOFT
         canvas.drawRoundRect(inset, y - half, width - inset, y + half, half, half, paint)
-        paint.color = Palette.ACCENT
+        // Preenchimento e cursor assumem a cor da última bolinha ultrapassada.
+        val current = sections.filter { it.startMs <= position }.maxByOrNull { it.startMs }
+        val cursorColor = current?.let { context.sectionColor(it.name) } ?: Palette.ACCENT
+        paint.color = cursorColor
         canvas.drawRoundRect(inset, y - half, xOf(position), y + half, half, half, paint)
         sections.forEach {
             paint.color = context.sectionColor(it.name)
             canvas.drawCircle(xOf(it.startMs), y, context.dp(8f).toFloat(), paint)
         }
         paint.color = Palette.TEXT
-        canvas.drawCircle(xOf(position), y, context.dp(11f).toFloat(), paint)
-        paint.color = Palette.ACCENT
-        canvas.drawCircle(xOf(position), y, context.dp(7f).toFloat(), paint)
+        canvas.drawCircle(xOf(position), y, context.dp(13f).toFloat(), paint)
+        paint.color = cursorColor
+        canvas.drawCircle(xOf(position), y, context.dp(10f).toFloat(), paint)
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
@@ -285,5 +279,73 @@ class TimelineView(context: Context) : View(context) {
     override fun performClick(): Boolean {
         super.performClick()
         return true
+    }
+}
+
+enum class Icon { BACK, RESTART, PREVIOUS, PLAY, PAUSE, STOP, NEXT, RAMP, LOOP, MENU }
+
+/** Ícones desenhados, para não virarem emoji colorido conforme o aparelho. */
+class IconView(context: Context, icon: Icon, private val iconDp: Float) : View(context) {
+    private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val path = android.graphics.Path()
+    var icon = icon
+        set(value) {
+            field = value
+            invalidate()
+        }
+    var tint = Palette.TEXT
+        set(value) {
+            field = value
+            invalidate()
+        }
+
+    private fun Canvas.triangle(x1: Float, y1: Float, x2: Float, y2: Float, x3: Float, y3: Float) {
+        path.reset()
+        path.moveTo(x1, y1)
+        path.lineTo(x2, y2)
+        path.lineTo(x3, y3)
+        path.close()
+        drawPath(path, paint)
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        val s = minOf(context.dp(iconDp), width, height).toFloat()
+        val l = (width - s) / 2
+        val t = (height - s) / 2
+        fun x(v: Float) = l + s * v
+        fun y(v: Float) = t + s * v
+        paint.color = tint
+        paint.style = Paint.Style.FILL
+        paint.strokeWidth = s * 0.1f
+        paint.strokeCap = Paint.Cap.ROUND
+        when (icon) {
+            Icon.PLAY -> canvas.triangle(x(.2f), y(.08f), x(.92f), y(.5f), x(.2f), y(.92f))
+            Icon.PAUSE -> {
+                canvas.drawRect(x(.18f), y(.1f), x(.4f), y(.9f), paint)
+                canvas.drawRect(x(.6f), y(.1f), x(.82f), y(.9f), paint)
+            }
+            Icon.STOP -> canvas.drawRect(x(.16f), y(.16f), x(.84f), y(.84f), paint)
+            Icon.RESTART, Icon.PREVIOUS -> {
+                canvas.drawRect(x(.1f), y(.14f), x(.22f), y(.86f), paint)
+                canvas.triangle(x(.9f), y(.12f), x(.26f), y(.5f), x(.9f), y(.88f))
+            }
+            Icon.NEXT -> {
+                canvas.triangle(x(.1f), y(.12f), x(.74f), y(.5f), x(.1f), y(.88f))
+                canvas.drawRect(x(.78f), y(.14f), x(.9f), y(.86f), paint)
+            }
+            Icon.RAMP -> canvas.triangle(x(.05f), y(.18f), x(.95f), y(.82f), x(.05f), y(.82f))
+            Icon.BACK -> {
+                canvas.drawLine(x(.65f), y(.15f), x(.3f), y(.5f), paint)
+                canvas.drawLine(x(.3f), y(.5f), x(.65f), y(.85f), paint)
+            }
+            Icon.MENU -> listOf(.18f, .5f, .82f).forEach { canvas.drawCircle(x(.5f), y(it), s * .09f, paint) }
+            Icon.LOOP -> {
+                paint.style = Paint.Style.STROKE
+                canvas.drawRoundRect(x(.1f), y(.25f), x(.9f), y(.75f), s * .2f, s * .2f, paint)
+                paint.style = Paint.Style.FILL
+                canvas.triangle(x(.42f), y(.08f), x(.68f), y(.25f), x(.42f), y(.42f))
+                canvas.triangle(x(.58f), y(.58f), x(.32f), y(.75f), x(.58f), y(.92f))
+            }
+        }
     }
 }

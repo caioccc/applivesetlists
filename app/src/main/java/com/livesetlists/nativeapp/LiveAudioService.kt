@@ -30,9 +30,11 @@ class LiveAudioService : Service() {
     interface Listener {
         fun onPlaybackChanged(playing: Boolean) {}
         fun onError(message: String) {}
-        /** Tempo do compasso 4/4 de 0 (tempo 1) a 3; -1 apaga o indicador. */
+        /** Tempo dentro do compasso, de 0 (tempo 1) em diante; -1 apaga o indicador. */
         fun onBeat(beat: Int) {}
         fun onStageStateChanged() {}
+        /** A música parou (Stop ou fim), e não apenas pausou. */
+        fun onStopped() {}
     }
 
     private val binder = LocalBinder()
@@ -58,6 +60,19 @@ class LiveAudioService : Service() {
         private set
     var globalMix = false
         private set
+    /** Tom que vai tocar (com transposição). O pad pode sustentar outro entre músicas. */
+    var toneKey = "C"
+        private set
+    var transposeSteps = 0
+        private set
+    var beatsPerBar = 4
+        private set
+    var ramping = false
+        private set
+    val padsActive get() = padsOn && pads.isNotEmpty()
+    var crossfadeMs: Long
+        get() = preferences.getLong(KEY_CROSSFADE, 3000L)
+        set(value) = preferences.edit().putLong(KEY_CROSSFADE, value.coerceIn(1000L, 5000L)).apply()
 
     private var sections: List<Section> = emptyList()
     private var music: MediaPlayer? = null
@@ -77,6 +92,11 @@ class LiveAudioService : Service() {
     private var ramp = 1f // multiplicador do fade de emergência sobre FX e pads
     private var fadeLastTick = 0L
     private var factoryPreset = ""
+    private var master = 1f // rampa: cai a zero antes do stop
+    private var padIn = 1f // entrada suave no crossfade entre tons
+    private var padHold = false // pad escolhido à mão, sustentado entre músicas
+    private var padFromPreviousSong = false
+    private var fadeClick = false // o Stop baixa também o click; a Rampa mantém
 
     private var foregroundStarted = false
     private var wakeLock: PowerManager.WakeLock? = null
@@ -120,7 +140,9 @@ class LiveAudioService : Service() {
     /** Carrega sem tocar. O pad da música anterior sai em fade-out. */
     fun load(newSong: Song, newSections: List<Section>) {
         halt()
-        releasePads()
+        val keepPad = padHold && padsOn
+        if (!keepPad) releasePads() // antes de cancelar a rampa, para o pad não subir
+        cancelRamp()
         release(music)
         release(loopPlayer)
         song = newSong
@@ -147,8 +169,14 @@ class LiveAudioService : Service() {
             listener?.onError("Loop não encontrado. Sincronize novamente.")
         }
 
-        padKey = StageFiles.rootKey(newSong.key)
-        loadPads()
+        toneKey = StageFiles.rootKey(newSong.key)
+        transposeSteps = 0
+        beatsPerBar = preferences.getInt(signatureKey(newSong), 4)
+        padFromPreviousSong = keepPad
+        if (!keepPad) {
+            padKey = toneKey
+            loadPads()
+        }
         stage.click()?.let { file -> if (clickId == 0) clickId = soundPool?.load(file.absolutePath, 1) ?: 0 }
         applyMix()
         updateNotification()
@@ -157,6 +185,8 @@ class LiveAudioService : Service() {
 
     fun unload() {
         halt()
+        cancelRamp()
+        padHold = false
         releasePads()
         release(music)
         release(loopPlayer)
@@ -208,11 +238,33 @@ class LiveAudioService : Service() {
     fun play() {
         if (song == null || playing) return
         playing = true
+        keepAlive()
+        // Pad herdado da música anterior: troca para o tom da nova com crossfade.
+        if (padFromPreviousSong && padKey != toneKey) changePadKey(toneKey)
+        padFromPreviousSong = false
+        padHold = false
+        startPadPlayers()
+        beatCount = 0
+        startTracks()
+        nextBeatAt = SystemClock.uptimeMillis()
+        handler.post(beat)
+        updateNotification()
+        listener?.onPlaybackChanged(true)
+    }
+
+    private fun keepAlive() {
         acquireWakeLock()
         startService(Intent(this, LiveAudioService::class.java))
         ensureForeground()
+    }
+
+    private fun startPadPlayers() {
         padsOn = true
         pads.values.forEach { runCatching { it.start() } }
+        listener?.onStageStateChanged()
+    }
+
+    private fun startTracks() {
         val player = music
         if (player != null) {
             runCatching { player.start() }
@@ -221,12 +273,7 @@ class LiveAudioService : Service() {
             virtualStartedAt = SystemClock.elapsedRealtime()
         }
         runCatching { loopPlayer?.start() }
-        beatCount = 0
-        nextBeatAt = SystemClock.uptimeMillis()
-        handler.post(beat)
         handler.post(ticker)
-        updateNotification()
-        listener?.onPlaybackChanged(true)
     }
 
     /** Pausa a música, o loop e o click; o pad continua soando. */
@@ -244,19 +291,34 @@ class LiveAudioService : Service() {
         handler.removeCallbacks(beat)
         handler.removeCallbacks(ticker)
         listener?.onBeat(-1)
-        runCatching { music?.pause() }
-        runCatching { loopPlayer?.pause() }
+        runCatching { music?.takeIf { it.isPlaying }?.pause() }
+        runCatching { loopPlayer?.takeIf { it.isPlaying }?.pause() }
     }
 
-    /** Para tudo, volta ao início e encerra o pad com fade-out. */
+    /** Fade-out de tudo e então para. Tocar Stop de novo para na hora. */
     fun stop() {
+        if (ramping && fadeClick || !playing && !padsOn) {
+            hardStop()
+            return
+        }
+        handler.removeCallbacks(rampStep)
+        fadeClick = true
+        ramping = true
+        handler.post(rampStep)
+        listener?.onStageStateChanged()
+    }
+
+    private fun hardStop() {
         loopIndex = -1
         listener?.onStageStateChanged()
         halt()
         seekTo(0L)
         runCatching { loopPlayer?.seekTo(0) }
-        releasePads()
+        padHold = false
+        releasePads() // antes de desfazer os fades, para o pad não voltar a subir
         resetFade()
+        cancelRamp()
+        padKey = toneKey
         loadPads()
         releaseWakeLock()
         if (foregroundStarted) {
@@ -265,6 +327,7 @@ class LiveAudioService : Service() {
         }
         stopSelf()
         listener?.onPlaybackChanged(false)
+        listener?.onStopped()
     }
 
     private fun finishSong() {
@@ -280,6 +343,7 @@ class LiveAudioService : Service() {
         seekTo(0L)
         updateNotification()
         listener?.onPlaybackChanged(false)
+        listener?.onStopped()
     }
 
     /** Salto pedido pelo músico: solta o loop se sair da seção. */
@@ -344,12 +408,12 @@ class LiveAudioService : Service() {
     private val beat = object : Runnable {
         override fun run() {
             if (!playing) return
-            val level = mixer.gain(MixerState.CLICK)
+            val level = mixer.gain(MixerState.CLICK) * if (fadeClick) master else 1f
             if (level > 0f) {
                 val (left, right) = mixer.stereo(MixerState.CLICK, level)
                 soundPool?.play(clickId, left, right, 1, 0, 1f)
             }
-            listener?.onBeat(beatCount % 4)
+            listener?.onBeat(beatCount % beatsPerBar)
             beatCount++
             // Agenda pelo horário ideal para o andamento não atrasar aos poucos.
             nextBeatAt += 60_000L / bpm
@@ -357,8 +421,32 @@ class LiveAudioService : Service() {
         }
     }
 
-    fun changeBpm(delta: Int) {
-        bpm = (bpm + delta).coerceIn(20, 300)
+    fun setBpm(value: Int) {
+        bpm = value.coerceIn(20, 300)
+        listener?.onStageStateChanged()
+    }
+
+    private fun signatureKey(value: Song) = "sig_" + value.syncId.ifBlank { value.id.toString() }
+
+    fun setBeatsPerBar(value: Int) {
+        val current = song ?: return
+        beatsPerBar = value.coerceIn(2, 12)
+        preferences.edit().putInt(signatureKey(current), beatsPerBar).apply()
+        listener?.onStageStateChanged()
+    }
+
+    /** Tom com a transposição, mantendo o sufixo (ex.: F#m). */
+    val displayKey: String
+        get() = song?.key.orEmpty().let { if (transposeSteps == 0) it else Transpose.shiftKey(it, transposeSteps) }
+
+    /** Transposição ao vivo: muda o tom exibido e o dos pads (o MP3 não é alterado). */
+    fun setTranspose(steps: Int) {
+        val current = song ?: return
+        transposeSteps = steps.coerceIn(-11, 11)
+        toneKey = StageFiles.rootKey(Transpose.shiftKey(StageFiles.rootKey(current.key), transposeSteps))
+        padFromPreviousSong = false
+        changePadKey(toneKey)
+        listener?.onStageStateChanged()
     }
 
     // ---------- pads ----------
@@ -373,43 +461,114 @@ class LiveAudioService : Service() {
     fun hasPad(layer: String) = layer in pads
 
     private fun releasePads() {
+        handler.removeCallbacks(padInStep)
         padsOn = false
         val leaving = pads.toMap()
         pads.clear()
         leaving.forEach { (layer, player) ->
             if (runCatching { player.isPlaying }.getOrDefault(false)) fadeOut(layer, player) else release(player)
         }
+        padIn = 1f
     }
 
     private fun fadeOut(layer: String, player: MediaPlayer) {
         val startedAt = SystemClock.uptimeMillis()
-        fadingPads[player] = layer to 1f
+        val start = ramp * master * padIn
+        val length = crossfadeMs.toFloat()
+        fadingPads[player] = layer to start
         handler.post(object : Runnable {
             override fun run() {
                 if (player !in fadingPads) return
-                val envelope = 1f - (SystemClock.uptimeMillis() - startedAt) / PAD_FADE_MS.toFloat()
+                val envelope = 1f - (SystemClock.uptimeMillis() - startedAt) / length
                 if (envelope <= 0f) {
                     fadingPads.remove(player)
                     release(player)
                     return
                 }
-                fadingPads[player] = layer to envelope
-                setLevel(player, layer, mixer.gain(layer) * envelope)
+                fadingPads[player] = layer to start * envelope
+                setLevel(player, layer, mixer.gain(layer) * start * envelope)
                 handler.postDelayed(this, 40L)
             }
         })
     }
 
-    /** Muda o tom só dos pads, com troca suave se estiverem soando. */
-    fun shiftPadKey(delta: Int) {
-        padKey = Transpose.shiftKey(padKey, delta)
+    private fun changePadKey(key: String) {
+        if (key == padKey) return
+        padKey = key
         val resume = padsOn
         releasePads()
         loadPads()
         if (resume) {
-            padsOn = true
-            pads.values.forEach { runCatching { it.start() } }
+            fadeInPads()
+            startPadPlayers()
         }
+    }
+
+    /** Pad contínuo escolhido no seletor: sustenta o ambiente, inclusive entre músicas. */
+    fun startPad(key: String) {
+        val wasOn = padsOn
+        padFromPreviousSong = false
+        changePadKey(StageFiles.rootKey(key))
+        padHold = true
+        if (!wasOn) {
+            keepAlive()
+            fadeInPads()
+            startPadPlayers()
+        }
+    }
+
+    fun stopPad() {
+        padHold = false
+        releasePads()
+        loadPads()
+        if (!playing) releaseWakeLock()
+        listener?.onStageStateChanged()
+    }
+
+    private val padInStep = object : Runnable {
+        override fun run() {
+            padIn = (padIn + 40f / crossfadeMs).coerceAtMost(1f)
+            applyMix()
+            if (padIn < 1f) handler.postDelayed(this, 40L)
+        }
+    }
+
+    private fun fadeInPads() {
+        handler.removeCallbacks(padInStep)
+        padIn = 0f
+        applyMix()
+        handler.post(padInStep)
+    }
+
+    // ---------- rampa ----------
+    private val rampStep = object : Runnable {
+        override fun run() {
+            master = (master - 40f / RAMP_MS).coerceAtLeast(0f)
+            applyMix()
+            if (master > 0f) handler.postDelayed(this, 40L) else hardStop()
+        }
+    }
+
+    /** Stop progressivo de FX, loop e pads; tocar de novo cancela e restaura o volume. */
+    fun toggleRamp() {
+        if (ramping) {
+            cancelRamp()
+            return
+        }
+        if (!playing && !padsOn) return
+        ramping = true
+        handler.post(rampStep)
+        listener?.onStageStateChanged()
+    }
+
+    private fun cancelRamp() {
+        val changed = ramping
+        handler.removeCallbacks(rampStep)
+        ramping = false
+        fadeClick = false
+        master = 1f
+        applyMix()
+        if (changed) listener?.onStageStateChanged()
     }
 
     // ---------- mixer ----------
@@ -509,9 +668,9 @@ class LiveAudioService : Service() {
     }
 
     private fun applyMix() {
-        setLevel(music, MixerState.FX, mixer.gain(MixerState.FX) * ramp)
-        setLevel(loopPlayer, MixerState.LOOP, mixer.gain(MixerState.LOOP))
-        pads.forEach { (layer, player) -> setLevel(player, layer, mixer.gain(layer) * ramp) }
+        setLevel(music, MixerState.FX, mixer.gain(MixerState.FX) * ramp * master)
+        setLevel(loopPlayer, MixerState.LOOP, mixer.gain(MixerState.LOOP) * master)
+        pads.forEach { (layer, player) -> setLevel(player, layer, mixer.gain(layer) * ramp * master * padIn) }
         // Pads já saindo têm volume atualizado só pelo seu próprio fadeOut (evita oscilação ao resetar o fade).
     }
 
@@ -620,7 +779,8 @@ class LiveAudioService : Service() {
         const val ACTION_STOP = "com.livesetlists.nativeapp.STOP"
         private const val CHANNEL_ID = "live-playback"
         private const val NOTIFICATION_ID = 8120
-        private const val PAD_FADE_MS = 3000L
+        private const val RAMP_MS = 4000f
+        private const val KEY_CROSSFADE = "pad_crossfade"
         private const val EMERGENCY_FADE_MS = 1500f
         private const val KEY_GLOBAL = "mix_global"
         private const val KEY_DEFAULT = "mix_default"

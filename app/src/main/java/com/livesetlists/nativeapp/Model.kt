@@ -20,13 +20,8 @@ data class Song(
     val hasAudio: Boolean get() = File(path).isFile
     val key: String get() = musicalKey.ifBlank { originalKey }
 
-    /** "Tom: E (Atual: D)" quando o tom customizado difere do original. */
-    val keyLabel: String
-        get() = when {
-            originalKey.isNotBlank() && musicalKey.isNotBlank() && originalKey != musicalKey ->
-                "Tom: $originalKey (Atual: $musicalKey)"
-            else -> "Tom: ${key.ifBlank { "—" }}"
-        }
+    /** Somente o tom que vai tocar. */
+    val keyLabel: String get() = "Tom: ${key.ifBlank { "—" }}"
 }
 
 data class Section(val name: String, val startMs: Long, val endMs: Long? = null)
